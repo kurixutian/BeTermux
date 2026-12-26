@@ -19,6 +19,7 @@ import android.widget.EditText;
 import android.widget.Toast;
 
 import java.io.File;
+import java.lang.ref.WeakReference;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -77,6 +78,11 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
 
     private final StringBuilder mCurrentCommand = new StringBuilder();
     private final StringBuilder mExpansionBuffer = new StringBuilder();
+    private WeakReference<TerminalSession> mLastInputSessionRef;
+    private boolean mAtCommandStart = true;
+    private boolean mAutocorrectSuggestionPending = false;
+    private long mInputGeneration = 0L;
+    private long mSuggestionGeneration = -1L;
 
     private static final String LOG_TAG = "TermuxTerminalViewClient";
 
@@ -197,8 +203,9 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
             return;
         }
 
-        TerminalEmulator term = mActivity.getCurrentSession().getEmulator();
-        if (!term.isMouseTrackingActive() && !e.isFromSource(InputDevice.SOURCE_MOUSE)) {
+        TerminalSession currentSession = mActivity.getCurrentSession();
+        TerminalEmulator term = currentSession != null ? currentSession.getEmulator() : null;
+        if (term != null && !term.isMouseTrackingActive() && !e.isFromSource(InputDevice.SOURCE_MOUSE)) {
             boolean multiWindow = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && mActivity.isInMultiWindowMode())
                 || ViewUtils.isFloatingMultiWindow(mActivity);
             if (multiWindow && mActivity.getPreferences().isSoftKeyboardEnabled()) {
@@ -206,6 +213,7 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
             }
             if (!KeyboardUtils.areDisableSoftKeyboardFlagsSet(mActivity)) {
                 com.termux.view.TerminalView tv = mActivity.getTerminalView();
+                if (tv == null) return;
                 boolean hadFocus = tv.hasFocus();
                 if (!hadFocus) {
                     tv.requestFocusFromTouch();
@@ -263,42 +271,129 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
 
 
 
+    private void syncSessionState(TerminalSession session) {
+        TerminalSession prev = mLastInputSessionRef != null ? mLastInputSessionRef.get() : null;
+        if (session != prev) {
+            mLastInputSessionRef = session != null ? new WeakReference<>(session) : null;
+            resetInputTracking(true);
+        }
+    }
+
+    private static boolean isAlternateBufferActive(TerminalSession session) {
+        if (session == null) return false;
+        TerminalEmulator emulator = session.getEmulator();
+        return emulator != null && emulator.isAlternateBufferActive();
+    }
+
+    public void resetInputTracking(boolean resetCommandPosition) {
+        mExpansionBuffer.setLength(0);
+        mCurrentCommand.setLength(0);
+        if (resetCommandPosition) {
+            mAtCommandStart = true;
+        }
+        invalidatePendingAutocorrect();
+    }
+
+    public void invalidatePendingAutocorrect() {
+        mInputGeneration++;
+        if (mAutocorrectSuggestionPending) {
+            mAutocorrectSuggestionPending = false;
+            mSuggestionGeneration = -1L;
+            if (mActivity != null) {
+                mActivity.checkForAutocorrect(null);
+            }
+        }
+    }
+
+    public boolean isPendingAutocorrectValid() {
+        return mAutocorrectSuggestionPending && mSuggestionGeneration == mInputGeneration;
+    }
+
+    public long getInputGeneration() {
+        return mInputGeneration;
+    }
+
+    public boolean isAtCommandStart() {
+        return mAtCommandStart;
+    }
+
+    private static boolean isBufferClearingKey(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_TAB:
+            case KeyEvent.KEYCODE_ESCAPE:
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+            case KeyEvent.KEYCODE_MOVE_HOME:
+            case KeyEvent.KEYCODE_MOVE_END:
+            case KeyEvent.KEYCODE_PAGE_UP:
+            case KeyEvent.KEYCODE_PAGE_DOWN:
+            case KeyEvent.KEYCODE_FORWARD_DEL:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     @SuppressLint("RtlHardcoded")
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent e, TerminalSession currentSession) {
-        if (keyCode == KeyEvent.KEYCODE_ENTER) {
+        syncSessionState(currentSession);
+        boolean inAltScreen = isAlternateBufferActive(currentSession);
+        if (inAltScreen) {
+            mExpansionBuffer.setLength(0);
             mCurrentCommand.setLength(0);
-            mActivity.checkForAutocorrect(null);
-            TermuxActivity.markSessionActive(currentSession);
-        } else if (keyCode == KeyEvent.KEYCODE_DEL) {
-            if (mExpansionBuffer.length() > 0)
-                mExpansionBuffer.deleteCharAt(mExpansionBuffer.length() - 1);
-            if (mCurrentCommand.length() > 0) {
-                mCurrentCommand.deleteCharAt(mCurrentCommand.length() - 1);
-                mActivity.checkForAutocorrect(mCurrentCommand.toString());
-            }
+            invalidatePendingAutocorrect();
         }
-        if (handleVirtualKeys(keyCode, e, true)) return true;
 
-        if (keyCode == KeyEvent.KEYCODE_ENTER && !currentSession.isRunning()) {
+        boolean ctrlDown = (e != null && e.isCtrlPressed()) || mVirtualControlKeyDown;
+        if (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) {
+            resetInputTracking(true);
+            mActivity.checkForAutocorrect(null);
+            if (currentSession != null) {
+                TermuxActivity.markSessionActive(currentSession);
+            }
+        } else if (keyCode == KeyEvent.KEYCODE_DEL) {
+            com.betermux.features.TextExpansionStore.deleteLastCodePoint(mExpansionBuffer);
+            com.betermux.features.TextExpansionStore.deleteLastCodePoint(mCurrentCommand);
+            invalidatePendingAutocorrect();
+        } else if (ctrlDown || isBufferClearingKey(keyCode)) {
+            mExpansionBuffer.setLength(0);
+            mCurrentCommand.setLength(0);
+            if (ctrlDown && keyCode == KeyEvent.KEYCODE_C) {
+                mAtCommandStart = true;
+            } else if (keyCode == KeyEvent.KEYCODE_TAB || isBufferClearingKey(keyCode)) {
+                mAtCommandStart = false;
+            }
+            invalidatePendingAutocorrect();
+        }
+        if (e != null && handleVirtualKeys(keyCode, e, true)) return true;
+
+        if (keyCode == KeyEvent.KEYCODE_ENTER && currentSession != null && !currentSession.isRunning()) {
             mTermuxTerminalSessionActivityClient.removeFinishedSession(currentSession);
             return true;
-        } else if (!mActivity.getProperties().areHardwareKeyboardShortcutsDisabled() &&
+        } else if (e != null && !mActivity.getProperties().areHardwareKeyboardShortcutsDisabled() &&
             e.isCtrlPressed() && e.isAltPressed()) {
             // Get the unmodified code point:
             int unicodeChar = e.getUnicodeChar(0);
 
             if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN || unicodeChar == 'n'/* next */) {
+                resetInputTracking(true);
                 mTermuxTerminalSessionActivityClient.switchToSession(true);
             } else if (keyCode == KeyEvent.KEYCODE_DPAD_UP || unicodeChar == 'p' /* previous */) {
+                resetInputTracking(true);
                 mTermuxTerminalSessionActivityClient.switchToSession(false);
             } else if (unicodeChar == 'k'/* keyboard */) {
                 onToggleSoftKeyboardRequest();
             } else if (unicodeChar == 'm'/* menu */) {
                 mActivity.getTerminalView().showContextMenu();
             } else if (unicodeChar == 'r'/* rename */) {
-                mTermuxTerminalSessionActivityClient.renameSession(currentSession);
+                if (currentSession != null) {
+                    mTermuxTerminalSessionActivityClient.renameSession(currentSession);
+                }
             } else if (unicodeChar == 'c'/* create */) {
+                resetInputTracking(true);
                 mTermuxTerminalSessionActivityClient.addNewSession(false, null);
             } else if (unicodeChar == 's' /* speech */) {
                 mActivity.onSTTButtonClicked();
@@ -313,6 +408,7 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
             } else if (unicodeChar == '-') {
                 changeFontSize(false);
             } else if (unicodeChar >= '1' && unicodeChar <= '9') {
+                resetInputTracking(true);
                 int index = unicodeChar - '1';
                 mTermuxTerminalSessionActivityClient.switchToSession(index);
             }
@@ -418,7 +514,12 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
                 .replaceAll("^[\"'`(\\[{<]+|[\"'`)\\]}>,;]+$", "");
             if (token.isEmpty()) return false;
 
-            if (token.startsWith("file://")) {
+            boolean isFileUrl = token.startsWith("file://");
+            boolean isWebUrl = token.startsWith("http://") || token.startsWith("https://");
+            if ((isFileUrl || isWebUrl) && !com.betermux.features.BeTermuxSettings.isUrlDetectionEnabled(mActivity)) {
+                return false;
+            }
+            if (isFileUrl) {
                 token = token.substring("file://".length());
             }
             if (!token.contains("/") && !token.contains(".")) return false;
@@ -457,34 +558,88 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
 
     @Override
     public boolean onCodePoint(final int codePoint, boolean ctrlDown, TerminalSession session) {
-        if (!ctrlDown && !mVirtualControlKeyDown && !mVirtualFnKeyDown) {
-            if (Character.isWhitespace(codePoint)) {
-                // Text expansion: fire on Space or Tab only (not Enter/newline)
-                if ((codePoint == ' ' || codePoint == '\t')
-                        && mExpansionBuffer.length() > 0
-                        && com.betermux.features.BeTermuxSettings.isTextExpansionEnabled(mActivity)) {
+        syncSessionState(session);
+        boolean inAltScreen = isAlternateBufferActive(session);
+        if (inAltScreen) {
+            mExpansionBuffer.setLength(0);
+            mCurrentCommand.setLength(0);
+            invalidatePendingAutocorrect();
+        }
+
+        if (ctrlDown || mVirtualControlKeyDown || mVirtualFnKeyDown) {
+            mExpansionBuffer.setLength(0);
+            mCurrentCommand.setLength(0);
+            if ((ctrlDown || mVirtualControlKeyDown) && (codePoint == 3 || codePoint == 'c' || codePoint == 'C')) {
+                mAtCommandStart = true;
+            }
+            invalidatePendingAutocorrect();
+        } else if (!inAltScreen) {
+            if (codePoint == '\n' || codePoint == '\r') {
+                resetInputTracking(true);
+            } else if (codePoint == 27 /* ESC */) {
+                mExpansionBuffer.setLength(0);
+                mCurrentCommand.setLength(0);
+                mAtCommandStart = false;
+                invalidatePendingAutocorrect();
+            } else if (codePoint == '\177' || codePoint == '\b') {
+                com.betermux.features.TextExpansionStore.deleteLastCodePoint(mExpansionBuffer);
+                com.betermux.features.TextExpansionStore.deleteLastCodePoint(mCurrentCommand);
+                invalidatePendingAutocorrect();
+            } else if (Character.isWhitespace(codePoint)) {
+                if (mAutocorrectSuggestionPending) {
+                    invalidatePendingAutocorrect();
+                }
+                // Text expansion: fire on Space or Tab only (not Enter/newline), and never in alt-screen TUIs
+                boolean expansionAllowed = com.betermux.features.TextExpansionStore.shouldAllowExpansion(
+                    inAltScreen,
+                    com.betermux.features.BeTermuxSettings.isTextExpansionEnabled(mActivity),
+                    ctrlDown,
+                    mVirtualControlKeyDown,
+                    mVirtualFnKeyDown
+                );
+                if (expansionAllowed
+                        && com.betermux.features.TextExpansionStore.isTriggerBoundary(codePoint)
+                        && mExpansionBuffer.length() > 0) {
                     String trigger = mExpansionBuffer.toString();
                     String expansion = com.betermux.features.TextExpansionStore.findExpansion(mActivity, trigger);
-                    if (expansion != null) {
-                        mExpansionBuffer.setLength(0);
-                        mCurrentCommand.setLength(0);
-                        StringBuilder out = new StringBuilder();
-                        for (int i = 0; i < trigger.length(); i++) out.append('\177'); // DEL
-                        out.append(expansion).append((char) codePoint);
-                        byte[] bytes = out.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    if (expansion != null && session != null) {
+                        resetInputTracking(false);
+                        mAtCommandStart = false;
+                        String seq = com.betermux.features.TextExpansionStore.buildExpansionSequence(
+                            trigger, expansion, codePoint);
+                        byte[] bytes = seq.getBytes(java.nio.charset.StandardCharsets.UTF_8);
                         session.write(bytes, 0, bytes.length);
                         return true; // consume — don't send codePoint again
                     }
                 }
                 mExpansionBuffer.setLength(0);
-                if (mCurrentCommand.length() > 0) {
-                    mActivity.checkForAutocorrect(mCurrentCommand.toString());
+                if (codePoint == ' ' && mAtCommandStart && mCurrentCommand.length() > 0) {
+                    String token = mCurrentCommand.toString();
+                    mCurrentCommand.setLength(0);
+                    mAtCommandStart = false;
+                    mActivity.checkForAutocorrect(token);
+                    mAutocorrectSuggestionPending = true;
+                    mSuggestionGeneration = mInputGeneration;
+                } else {
+                    mCurrentCommand.setLength(0);
+                    if (codePoint == '\t' || mAtCommandStart) {
+                        mAtCommandStart = false;
+                    }
                 }
-                mCurrentCommand.setLength(0);
+            } else if (com.betermux.features.AutoCorrectHandler.isCommandPositionSeparator(codePoint)) {
+                resetInputTracking(true);
             } else if (codePoint >= 32) { // printable character
-                mExpansionBuffer.append((char) codePoint);
-                if (Character.isLetterOrDigit(codePoint) || codePoint == '-' || codePoint == '_') {
-                    mCurrentCommand.append((char) codePoint);
+                if (mAutocorrectSuggestionPending) {
+                    invalidatePendingAutocorrect();
+                }
+                com.betermux.features.TextExpansionStore.appendCodePoint(mExpansionBuffer, codePoint);
+                if (mAtCommandStart) {
+                    if (Character.isLetterOrDigit(codePoint) || codePoint == '-' || codePoint == '_') {
+                        com.betermux.features.TextExpansionStore.appendCodePoint(mCurrentCommand, codePoint);
+                    } else {
+                        mCurrentCommand.setLength(0);
+                        mAtCommandStart = false;
+                    }
                 }
             }
         }
@@ -570,7 +725,9 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
                 case 'v':
                     resultingCodePoint = -1;
                     AudioManager audio = (AudioManager) mActivity.getSystemService(Context.AUDIO_SERVICE);
-                    audio.adjustSuggestedStreamVolume(AudioManager.ADJUST_SAME, AudioManager.USE_DEFAULT_STREAM_TYPE, AudioManager.FLAG_SHOW_UI);
+                    if (audio != null) {
+                        audio.adjustSuggestedStreamVolume(AudioManager.ADJUST_SAME, AudioManager.USE_DEFAULT_STREAM_TYPE, AudioManager.FLAG_SHOW_UI);
+                    }
                     break;
 
                 // Writing mode:
@@ -582,14 +739,16 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
             }
 
             if (resultingKeyCode != -1) {
-                TerminalEmulator term = session.getEmulator();
-                session.write(KeyHandler.getCode(resultingKeyCode, 0, term.isCursorKeysApplicationMode(), term.isKeypadApplicationMode()));
-            } else if (resultingCodePoint != -1) {
+                TerminalEmulator term = session != null ? session.getEmulator() : null;
+                if (term != null) {
+                    session.write(KeyHandler.getCode(resultingKeyCode, 0, term.isCursorKeysApplicationMode(), term.isKeypadApplicationMode()));
+                }
+            } else if (resultingCodePoint != -1 && session != null) {
                 session.writeCodePoint(altDown, resultingCodePoint);
             }
             return true;
         } else if (ctrlDown) {
-            if (codePoint == 106 /* Ctrl+j or \n */ && !session.isRunning()) {
+            if (codePoint == 106 /* Ctrl+j or \n */ && session != null && !session.isRunning()) {
                 mTermuxTerminalSessionActivityClient.removeFinishedSession(session);
                 return true;
             }
@@ -826,6 +985,10 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
     }
 
     public void showUrlSelection() {
+        if (!com.betermux.features.BeTermuxSettings.isUrlDetectionEnabled(mActivity)) {
+            Toast.makeText(mActivity, "URL detection is disabled in Settings", Toast.LENGTH_SHORT).show();
+            return;
+        }
         TerminalSession session = mActivity.getCurrentSession();
         if (session == null) return;
 
@@ -936,8 +1099,9 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
         if (mActivity.pasteClipboardImageIfPresent()) return;
 
         String text = ShareUtils.getTextStringFromClipboardIfSet(mActivity, true);
-        if (text != null)
-            session.getEmulator().paste(text);
+        TerminalEmulator emulator = session.getEmulator();
+        if (text != null && emulator != null)
+            emulator.paste(text);
     }
 
 }

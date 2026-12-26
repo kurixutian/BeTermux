@@ -7,7 +7,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -22,9 +21,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -59,11 +56,12 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.betermux.compose.BeTermuxComposeTheme
-import com.betermux.compose.outlinedMenuCard
 import com.betermux.theme.LocalWarpPalette
+import com.betermux.theme.WarpDropdownMenu
 import com.termux.R
 
 enum class ChromeTabKind {
@@ -305,59 +303,65 @@ internal fun TermuxStatusLine(
     Column(modifier = modifier.fillMaxWidth().background(palette.surface)) {
         HorizontalDivider(thickness = 1.dp, color = palette.borderSubtle)
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-            val actionMaxWidth = (maxWidth - 112.dp).coerceAtLeast(144.dp)
+            val agyThreshold = if (showDeckButton) 520.dp else 480.dp
+            val showInlineAgy = maxWidth >= agyThreshold
             Row(
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                ToolbarAction(
+                    icon = R.drawable.ic_tab_drawer,
+                    description = stringResource(R.string.toolbar_workspace_drawer),
+                    tint = palette.textPrimary,
+                    actionWidth = 40.dp,
+                    onClick = callbacks::onOpenWorkspaceDrawer,
+                )
                 TermuxTabStripRow(
                     tabs = tabs,
                     livePorts = livePorts,
                     activeTabKey = activeTabKey,
-                    includeAddButton = false,
+                    includeAddButton = true,
+                    openAbove = true,
                     callbacks = callbacks,
-                    modifier = Modifier.weight(1f).widthIn(min = 112.dp),
+                    modifier = Modifier.weight(1f),
                 )
-                Row(
-                    modifier = Modifier
-                        .widthIn(max = actionMaxWidth)
-                        .horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    TerminalToolbar(
-                        compact = true,
-                        filesOpen = filesOpen,
-                        rightDrawerEnabled = rightDrawerEnabled,
-                        onDrawer = callbacks::onOpenWorkspaceDrawer,
-                        onToggleRightDrawer = callbacks::onToggleRightDrawer,
-                        onOpenProjectDir = callbacks::onOpenProjectDirectory,
-                        onOpenFileManager = callbacks::onOpenFileManager,
-                        onLocalhost = callbacks::onOpenLocalhost,
-                        onKeys = callbacks::onToggleExtraKeys,
-                        onQuickCommands = callbacks::onQuickCommands,
-                        onNewBrowserTab = callbacks::onNewBrowserTab,
-                        onPackageManager = callbacks::onOpenPackageManager,
-                        onClearTerminal = callbacks::onClearTerminal,
-                        onUploadImage = callbacks::onUploadImage,
-                        onSpeechToText = callbacks::onSpeechToText,
-                        onToggleAutocorrect = callbacks::onToggleAutocorrect,
-                        onTipsAndShortcuts = callbacks::onTipsAndShortcuts,
-                        onSettings = callbacks::onOpenSettings,
-                        onOpenAntigravityQuota = callbacks::onOpenAntigravityQuota,
+                if (showInlineAgy) {
+                    AgyHeaderChip(
+                        onClick = callbacks::onOpenAntigravityQuota,
+                        modifier = Modifier
+                            .padding(horizontal = 4.dp)
+                            .widthIn(max = 160.dp),
                     )
-                    if (showDeckButton) {
-                        IconButton(
-                            onClick = callbacks::onReopenDeck,
-                            modifier = Modifier.size(48.dp),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_dual_screen),
-                                contentDescription = stringResource(R.string.show_controls_second_screen),
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                    }
+                }
+                TerminalToolbar(
+                    compact = true,
+                    filesOpen = filesOpen,
+                    rightDrawerEnabled = rightDrawerEnabled,
+                    onDrawer = callbacks::onOpenWorkspaceDrawer,
+                    onToggleRightDrawer = callbacks::onToggleRightDrawer,
+                    onOpenProjectDir = callbacks::onOpenProjectDirectory,
+                    onOpenFileManager = callbacks::onOpenFileManager,
+                    onLocalhost = callbacks::onOpenLocalhost,
+                    onKeys = callbacks::onToggleExtraKeys,
+                    onQuickCommands = callbacks::onQuickCommands,
+                    onNewBrowserTab = callbacks::onNewBrowserTab,
+                    onPackageManager = callbacks::onOpenPackageManager,
+                    onClearTerminal = callbacks::onClearTerminal,
+                    onUploadImage = callbacks::onUploadImage,
+                    onSpeechToText = callbacks::onSpeechToText,
+                    onToggleAutocorrect = callbacks::onToggleAutocorrect,
+                    onTipsAndShortcuts = callbacks::onTipsAndShortcuts,
+                    onSettings = callbacks::onOpenSettings,
+                    onOpenAntigravityQuota = callbacks::onOpenAntigravityQuota,
+                )
+                if (showDeckButton) {
+                    ToolbarAction(
+                        icon = R.drawable.ic_dual_screen,
+                        description = stringResource(R.string.show_controls_second_screen),
+                        tint = MaterialTheme.colorScheme.primary,
+                        actionWidth = 40.dp,
+                        onClick = callbacks::onReopenDeck,
+                    )
                 }
             }
         }
@@ -373,6 +377,7 @@ internal fun TermuxTabStripRow(
     includeAddButton: Boolean,
     callbacks: TermuxChromeCallbacks,
     modifier: Modifier = Modifier,
+    openAbove: Boolean = false,
 ) {
     val listState = rememberLazyListState()
     LaunchedEffect(activeTabKey, tabs.size) {
@@ -394,18 +399,20 @@ internal fun TermuxTabStripRow(
             ChromeTabPill(
                 item = item,
                 isActive = item.key == activeTabKey,
+                openAbove = openAbove,
                 callbacks = callbacks,
             )
         }
         items(livePorts.take(3), key = { "port_${it.port}" }) { srv ->
             LivePortChip(
                 server = srv,
+                openAbove = openAbove,
                 callbacks = callbacks,
             )
         }
         if (includeAddButton) {
             item(key = "add_tab_button") {
-                AddTabChip(callbacks = callbacks)
+                AddTabChip(openAbove = openAbove, callbacks = callbacks)
             }
         }
     }
@@ -415,6 +422,7 @@ internal fun TermuxTabStripRow(
 private fun ChromeTabPill(
     item: ChromeTabItem,
     isActive: Boolean,
+    openAbove: Boolean,
     callbacks: TermuxChromeCallbacks,
 ) {
     val palette = LocalWarpPalette.current
@@ -527,10 +535,12 @@ private fun ChromeTabPill(
         }
 
         if (item.kind != ChromeTabKind.LOCALHOST) {
-            DropdownMenu(
+            val menuMaxHeight = rememberMaxMenuHeight(expanded = menuExpanded)
+            WarpDropdownMenu(
                 expanded = menuExpanded,
                 onDismissRequest = { menuExpanded = false },
-                modifier = Modifier.outlinedMenuCard(),
+                modifier = Modifier.heightIn(max = menuMaxHeight),
+                offset = if (openAbove) DpOffset(0.dp, (-4).dp) else DpOffset(0.dp, 4.dp),
             ) {
                 val menuItems = when (item.kind) {
                     ChromeTabKind.TERMINAL -> listOf(
@@ -563,6 +573,7 @@ private fun ChromeTabPill(
 @Composable
 private fun LivePortChip(
     server: LivePortItem,
+    openAbove: Boolean,
     callbacks: TermuxChromeCallbacks,
 ) {
     val palette = LocalWarpPalette.current
@@ -606,10 +617,12 @@ private fun LivePortChip(
             }
         }
 
-        DropdownMenu(
+        val menuMaxHeight = rememberMaxMenuHeight(expanded = menuExpanded)
+        WarpDropdownMenu(
             expanded = menuExpanded,
             onDismissRequest = { menuExpanded = false },
-            modifier = Modifier.outlinedMenuCard(),
+            modifier = Modifier.heightIn(max = menuMaxHeight),
+            offset = if (openAbove) DpOffset(0.dp, (-4).dp) else DpOffset(0.dp, 4.dp),
         ) {
             val header = ":${server.port}" +
                 if (!server.processName.isNullOrBlank()) " • ${server.processName} (PID ${server.pid})" else ""
@@ -640,7 +653,10 @@ private fun LivePortChip(
 }
 
 @Composable
-private fun AddTabChip(callbacks: TermuxChromeCallbacks) {
+private fun AddTabChip(
+    openAbove: Boolean,
+    callbacks: TermuxChromeCallbacks,
+) {
     val palette = LocalWarpPalette.current
     val shape = RoundedCornerShape(9.dp)
     val newTabDescription = stringResource(R.string.new_tab_action)
@@ -669,10 +685,12 @@ private fun AddTabChip(callbacks: TermuxChromeCallbacks) {
             }
         }
 
-        DropdownMenu(
+        val menuMaxHeight = rememberMaxMenuHeight(expanded = menuExpanded)
+        WarpDropdownMenu(
             expanded = menuExpanded,
             onDismissRequest = { menuExpanded = false },
-            modifier = Modifier.outlinedMenuCard(),
+            modifier = Modifier.heightIn(max = menuMaxHeight),
+            offset = if (openAbove) DpOffset(0.dp, (-4).dp) else DpOffset(0.dp, 4.dp),
         ) {
             OutlinedMenuItems(
                 items = listOf(

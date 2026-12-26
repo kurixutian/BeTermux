@@ -1,12 +1,13 @@
 package com.termux.app
 
+import android.graphics.Rect
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -15,13 +16,14 @@ import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -32,19 +34,95 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.betermux.compose.MenuItemDivider
-import com.betermux.compose.outlinedMenuCard
 import com.betermux.features.AntigravityQuotaManager
+import com.betermux.features.AntigravityQuotaState
 import com.betermux.theme.LocalWarpPalette
+import com.betermux.theme.WarpDropdownMenu
+import com.betermux.theme.WarpPalette
 import com.termux.R
 import kotlin.math.roundToInt
+
+private data class AgyQuotaDisplay(
+    val chipLabel: String,
+    val menuLabel: String,
+    val tint: Color,
+)
+
+private fun resolveAgyQuotaDisplay(
+    quotaState: AntigravityQuotaState,
+    palette: WarpPalette,
+): AgyQuotaDisplay {
+    val budget = quotaState.budget
+    return when {
+        !quotaState.isLoggedIn -> AgyQuotaDisplay(
+            chipLabel = "AGY Login",
+            menuLabel = "Antigravity Quota (Login)",
+            tint = palette.warning,
+        )
+        budget == null -> AgyQuotaDisplay(
+            chipLabel = "AGY",
+            menuLabel = "Antigravity Quota",
+            tint = palette.textSecondary,
+        )
+        budget.isDailyLimitReached -> AgyQuotaDisplay(
+            chipLabel = "AGY Limit (${budget.targetDays}d)",
+            menuLabel = "Antigravity Quota (Limit, ${budget.targetDays}d)",
+            tint = palette.error,
+        )
+        else -> {
+            val leftPct = (budget.remainingTodayFraction * 100.0).roundToInt()
+            val dailyPct = (budget.dailyBudgetFraction * 100.0).roundToInt()
+            AgyQuotaDisplay(
+                chipLabel = "AGY $leftPct%/$dailyPct% (${budget.targetDays}d)",
+                menuLabel = "Antigravity Quota ($leftPct%/$dailyPct%, ${budget.targetDays}d)",
+                tint = palette.success,
+            )
+        }
+    }
+}
+
+/**
+ * Computes a zoom- and IME-aware maximum height for pop-out menus so Compose's
+ * DropdownMenu positioner keeps the menu clear of the toolbar / status line.
+ */
+@Composable
+internal fun rememberMaxMenuHeight(
+    expanded: Boolean,
+    clearance: Dp = 108.dp,
+    minHeight: Dp = 96.dp,
+    capHeight: Dp = 360.dp,
+): Dp {
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val configuration = LocalConfiguration.current
+    val displayMetrics = LocalContext.current.resources.displayMetrics
+    return remember(expanded, view, density.density, configuration.screenHeightDp, configuration.orientation) {
+        val rect = Rect()
+        view.getWindowVisibleDisplayFrame(rect)
+        val visiblePx = if (rect.height() > 0) {
+            rect.height()
+        } else {
+            (configuration.screenHeightDp * displayMetrics.density).roundToInt()
+        }
+        val visibleHeightDp = (visiblePx / density.density).dp
+        (visibleHeightDp - clearance).coerceAtLeast(minHeight).coerceAtMost(capHeight)
+    }
+}
 
 @Composable
 internal fun TerminalToolbar(
@@ -69,8 +147,13 @@ internal fun TerminalToolbar(
     onOpenAntigravityQuota: () -> Unit = {},
 ) {
     val palette = LocalWarpPalette.current
+    val quotaState by AntigravityQuotaManager.state.collectAsState()
     var filesMenuOpen by remember { mutableStateOf(false) }
     var moreMenuOpen by remember { mutableStateOf(false) }
+    val actionWidth = if (compact) 40.dp else 48.dp
+    val menuOffset = if (compact) DpOffset(0.dp, (-4).dp) else DpOffset(0.dp, 4.dp)
+    val filesMenuMaxHeight = rememberMaxMenuHeight(expanded = filesMenuOpen)
+    val moreMenuMaxHeight = rememberMaxMenuHeight(expanded = moreMenuOpen)
 
     LaunchedEffect(rightDrawerEnabled) {
         if (rightDrawerEnabled) {
@@ -80,9 +163,16 @@ internal fun TerminalToolbar(
 
     Row(
         modifier = Modifier
-            .then(if (compact) Modifier.wrapContentWidth() else Modifier.fillMaxWidth())
-            .heightIn(min = 48.dp)
-            .padding(horizontal = 4.dp),
+            .then(
+                if (compact) {
+                    Modifier.wrapContentWidth()
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 4.dp)
+                },
+            )
+            .heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (!compact) {
@@ -90,21 +180,31 @@ internal fun TerminalToolbar(
                 icon = R.drawable.ic_tab_drawer,
                 description = stringResource(R.string.toolbar_workspace_drawer),
                 tint = palette.textPrimary,
+                actionWidth = actionWidth,
                 onClick = onDrawer,
             )
-            Spacer(Modifier.weight(1f))
-            AgyHeaderChip(onClick = onOpenAntigravityQuota)
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                AgyHeaderChip(
+                    onClick = onOpenAntigravityQuota,
+                    modifier = Modifier.padding(end = 4.dp),
+                )
+            }
         }
         ToolbarAction(
             icon = R.drawable.ic_keyboard,
             description = stringResource(R.string.toolbar_extra_keys),
             tint = palette.textPrimary,
+            actionWidth = actionWidth,
             onClick = onKeys,
         )
         ToolbarAction(
             icon = R.drawable.ic_localhost,
             description = stringResource(R.string.toolbar_localhost),
             tint = palette.textPrimary,
+            actionWidth = actionWidth,
             onClick = onLocalhost,
         )
 
@@ -129,6 +229,7 @@ internal fun TerminalToolbar(
                 icon = filesIconRes,
                 description = stringResource(filesDescriptionRes),
                 tint = filesTint,
+                actionWidth = actionWidth,
                 onClick = {
                     if (rightDrawerEnabled) {
                         onToggleRightDrawer()
@@ -137,10 +238,11 @@ internal fun TerminalToolbar(
                     }
                 },
             )
-            DropdownMenu(
+            WarpDropdownMenu(
                 expanded = filesMenuOpen && !rightDrawerEnabled,
                 onDismissRequest = { filesMenuOpen = false },
-                modifier = Modifier.outlinedMenuCard(),
+                modifier = Modifier.heightIn(max = filesMenuMaxHeight),
+                offset = menuOffset,
             ) {
                 OutlinedMenuItems(
                     items = listOf(
@@ -157,23 +259,30 @@ internal fun TerminalToolbar(
                 icon = R.drawable.ic_more_vert,
                 description = stringResource(R.string.toolbar_more_options),
                 tint = palette.textPrimary,
+                actionWidth = actionWidth,
                 onClick = { moreMenuOpen = !moreMenuOpen },
             )
-            DropdownMenu(
+            WarpDropdownMenu(
                 expanded = moreMenuOpen,
                 onDismissRequest = { moreMenuOpen = false },
-                modifier = Modifier.outlinedMenuCard(),
+                modifier = Modifier.heightIn(max = moreMenuMaxHeight),
+                offset = menuOffset,
             ) {
+                val moreItems = buildList {
+                    if (quotaState.isCliInstalled) {
+                        val agyDisplay = resolveAgyQuotaDisplay(quotaState, palette)
+                        add(agyDisplay.menuLabel to onOpenAntigravityQuota)
+                    }
+                    add(stringResource(R.string.menu_quick_commands) to onQuickCommands)
+                    add(stringResource(R.string.menu_package_manager) to onPackageManager)
+                    add(stringResource(R.string.menu_clear_terminal) to onClearTerminal)
+                    add(stringResource(R.string.menu_speech_to_text) to onSpeechToText)
+                    add(stringResource(R.string.menu_toggle_autocorrect) to onToggleAutocorrect)
+                    add(stringResource(R.string.menu_tips_and_shortcuts) to onTipsAndShortcuts)
+                    add(stringResource(R.string.action_open_settings) to onSettings)
+                }
                 OutlinedMenuItems(
-                    items = listOf(
-                        stringResource(R.string.menu_quick_commands) to onQuickCommands,
-                        stringResource(R.string.menu_package_manager) to onPackageManager,
-                        stringResource(R.string.menu_clear_terminal) to onClearTerminal,
-                        stringResource(R.string.menu_speech_to_text) to onSpeechToText,
-                        stringResource(R.string.menu_toggle_autocorrect) to onToggleAutocorrect,
-                        stringResource(R.string.menu_tips_and_shortcuts) to onTipsAndShortcuts,
-                        stringResource(R.string.action_open_settings) to onSettings,
-                    ),
+                    items = moreItems,
                     onDismiss = { moreMenuOpen = false },
                 )
             }
@@ -182,63 +291,84 @@ internal fun TerminalToolbar(
 }
 
 @Composable
-private fun AgyHeaderChip(onClick: () -> Unit) {
+internal fun AgyHeaderChip(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val palette = LocalWarpPalette.current
     val accent = MaterialTheme.colorScheme.primary
     val quotaState by AntigravityQuotaManager.state.collectAsState()
     if (!quotaState.isCliInstalled) return
 
-    val budget = quotaState.budget
-    val (label, tint) = when {
-        !quotaState.isLoggedIn -> "AGY Login" to palette.warning
-        budget == null -> "AGY" to palette.textSecondary
-        budget.isDailyLimitReached -> "AGY Limit (${budget.targetDays}d)" to palette.error
-        else -> {
-            val leftPct = (budget.remainingTodayFraction * 100.0).roundToInt()
-            val dailyPct = (budget.dailyBudgetFraction * 100.0).roundToInt()
-            "AGY $leftPct%/$dailyPct% (${budget.targetDays}d)" to palette.success
-        }
-    }
+    val display = resolveAgyQuotaDisplay(quotaState, palette)
     val shape = RoundedCornerShape(8.dp)
-    Row(
-        modifier = Modifier
-            .padding(end = 4.dp)
+    BoxWithConstraints(
+        modifier = modifier
             .heightIn(min = 32.dp)
             .clip(shape)
             .background(palette.surfaceElevated, shape)
-            .border(1.dp, tint.copy(alpha = 0.55f), shape)
+            .border(1.dp, display.tint.copy(alpha = 0.55f), shape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 4.dp)
             .testTag("agy_header_chip"),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        contentAlignment = Alignment.Center,
     ) {
-        Icon(
-            imageVector = Icons.Default.AutoAwesome,
-            contentDescription = "Antigravity Quota",
-            tint = accent,
-            modifier = Modifier.size(13.dp)
-        )
-        Text(
-            text = label,
-            color = tint,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            fontFamily = FontFamily.Monospace,
-            maxLines = 1
-        )
+        val iconOnly = maxWidth < 56.dp
+        Row(
+            modifier = Modifier.padding(
+                horizontal = if (iconOnly) 6.dp else 8.dp,
+                vertical = 4.dp,
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.AutoAwesome,
+                contentDescription = "Antigravity Quota",
+                tint = accent,
+                modifier = Modifier.size(13.dp),
+            )
+            if (!iconOnly) {
+                Text(
+                    text = display.chipLabel,
+                    color = display.tint,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun ToolbarAction(icon: Int, description: String, tint: Color, onClick: () -> Unit) {
-    IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
-        Icon(
-            painter = painterResource(icon),
-            contentDescription = description,
-            tint = tint,
-            modifier = Modifier.size(20.dp),
-        )
+internal fun ToolbarAction(
+    icon: Int,
+    description: String,
+    tint: Color,
+    actionWidth: Dp = 48.dp,
+    onClick: () -> Unit,
+) {
+    val buttonContent: @Composable () -> Unit = {
+        IconButton(
+            onClick = onClick,
+            modifier = Modifier.size(width = actionWidth, height = 48.dp),
+        ) {
+            Icon(
+                painter = painterResource(icon),
+                contentDescription = description,
+                tint = tint,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+    }
+    if (actionWidth < 48.dp) {
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified) {
+            buttonContent()
+        }
+    } else {
+        buttonContent()
     }
 }
 

@@ -1,7 +1,9 @@
 package com.betermux.features
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -53,5 +55,92 @@ class LocalhostServerManagerTest {
         assertNotNull(match)
         assertEquals(102, match?.pid)
         assertTrue(match?.comm == "python3")
+    }
+
+    @Test
+    fun isLoopbackOrWildcardAddress_supportsDualStackAndRejectsExternal() {
+        assertTrue(LocalhostServerManager.isLoopbackOrWildcardAddress("0100007F", isIpv6 = false)) // 127.0.0.1 LE
+        assertTrue(LocalhostServerManager.isLoopbackOrWildcardAddress("0200007F", isIpv6 = false)) // 127.0.0.2 LE
+        assertTrue(LocalhostServerManager.isLoopbackOrWildcardAddress("00000000", isIpv6 = false)) // 0.0.0.0
+        assertFalse(LocalhostServerManager.isLoopbackOrWildcardAddress("0F02000A", isIpv6 = false)) // 10.0.2.15
+        assertFalse(LocalhostServerManager.isLoopbackOrWildcardAddress("ZZZZZZZZ", isIpv6 = false))
+
+        assertTrue(LocalhostServerManager.isLoopbackOrWildcardAddress("00000000000000000000000001000000", isIpv6 = true)) // ::1 LE
+        assertTrue(LocalhostServerManager.isLoopbackOrWildcardAddress("00000000000000000000000000000001", isIpv6 = true)) // ::1 BE
+        assertTrue(LocalhostServerManager.isLoopbackOrWildcardAddress("0000000000000000FFFF00000100007F", isIpv6 = true)) // ::ffff:127.0.0.1
+        assertFalse(LocalhostServerManager.isLoopbackOrWildcardAddress("20010DB8000000000000000000000001", isIpv6 = true))
+    }
+
+    @Test
+    fun mergeListeningServersByPort_prefersAttributedDualStackEntry() {
+        val sockets = listOf(
+            LocalhostServerManager.ListeningSocket(port = 5173, inode = 100L, uid = 10299),
+            LocalhostServerManager.ListeningSocket(port = 5173, inode = 200L, uid = 10299),
+        )
+        val inodeMap = mapOf(
+            200L to LocalhostServerManager.ProcInfo(420, "node", "node vite --port 5173"),
+        )
+
+        val merged = LocalhostServerManager.mergeListeningServersByPort(sockets, inodeMap, myPid = 10)
+        assertEquals(1, merged.size)
+        assertEquals(5173, merged[0].port)
+        assertEquals(420, merged[0].pid)
+        assertEquals("node", merged[0].processName)
+        assertTrue(merged[0].isKillable)
+    }
+
+    @Test
+    fun resolveFallbackAttribution_neverGuessesGenericRuntimeWithoutPort() {
+        val procs = listOf(
+            LocalhostServerManager.ProcInfo(201, "node", "node /app/worker.js"),
+            LocalhostServerManager.ProcInfo(202, "python3", "python3 -u script.py"),
+        )
+
+        assertNull(LocalhostServerManager.findMatchingProcessForPort(3000, procs))
+        val fallback = LocalhostServerManager.resolveFallbackAttribution(3000, procs)
+        assertEquals(3000, fallback.port)
+        assertNull(fallback.pid)
+        assertEquals("localhost", fallback.processName)
+        assertFalse(fallback.isKillable)
+    }
+
+    @Test
+    fun verifyProcessIdentity_rejectsPidReuseByCommOrUidMismatch() {
+        assertEquals(10299, LocalhostServerManager.parseProcStatusUid("Name:\tnode\nUid:\t10299\t10299\t10299\t10299\n"))
+        assertTrue(
+            LocalhostServerManager.verifyProcessIdentity(
+                expectedProcessName = "node",
+                expectedUid = 10299,
+                actualComm = "node",
+                actualCmdline = "node vite",
+                actualUid = 10299,
+            )
+        )
+        assertFalse(
+            LocalhostServerManager.verifyProcessIdentity(
+                expectedProcessName = "node",
+                expectedUid = 10299,
+                actualComm = "python3",
+                actualCmdline = "python3 -m http.server 8000",
+                actualUid = 10299,
+            )
+        )
+        assertFalse(
+            LocalhostServerManager.verifyProcessIdentity(
+                expectedProcessName = "node",
+                expectedUid = 10299,
+                actualComm = "node",
+                actualCmdline = "node vite",
+                actualUid = 10300,
+            )
+        )
+    }
+
+    @Test
+    fun antigravityQuotaBackoff_doublesAndCapsAtMax() {
+        assertEquals(120_000L, computePollDelayMs(0))
+        assertEquals(240_000L, computePollDelayMs(1))
+        assertEquals(480_000L, computePollDelayMs(2))
+        assertEquals(1_800_000L, computePollDelayMs(10))
     }
 }

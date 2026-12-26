@@ -398,6 +398,7 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
     @SuppressLint("InflateParams")
     public void renameSession(final TerminalSession sessionToRename) {
         if (sessionToRename == null) return;
+        if (!BeTermuxSettings.isSessionRenameEnabled(mActivity)) return;
 
         TextInputDialogUtils.textInput(mActivity, R.string.title_rename_session, sessionToRename.mSessionName, R.string.action_rename_session_confirm, text -> {
             renameSession(sessionToRename, text);
@@ -493,12 +494,14 @@ public class TermuxTerminalSessionActivityClient extends TermuxTerminalSessionCl
         }
         setCurrentSession(newTerminalSession);
 
-        // Startup script — dot-source into the live shell if enabled and file exists
-        if (BeTermuxSettings.isStartupScriptEnabled(mActivity)) {
+        // Startup script — dot-source into the live shell if enabled, not failsafe, and file exists
+        if (!isFailSafe && BeTermuxSettings.isStartupScriptEnabled(mActivity)) {
             String scriptPath = TermuxConstants.TERMUX_DATA_HOME_DIR_PATH + "/startup-script.sh";
             if (new java.io.File(scriptPath).exists()) {
-                String cmd = ". " + scriptPath + "\n";
-                newTerminalSession.write(cmd.getBytes(), 0, cmd.length());
+                String quotedPath = "'" + scriptPath.replace("'", "'\\''") + "'";
+                String cmd = ". " + quotedPath + "\n";
+                byte[] cmdBytes = cmd.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                newTerminalSession.write(cmdBytes, 0, cmdBytes.length);
             }
         }
 

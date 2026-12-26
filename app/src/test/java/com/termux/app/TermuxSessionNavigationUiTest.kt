@@ -333,7 +333,7 @@ class TermuxSessionNavigationUiTest {
         composeRule.onNodeWithContentDescription("New tab").performClick()
         composeRule.onNodeWithText("New Terminal Tab").assertIsDisplayed()
         composeRule.runOnIdle { controller.setVisibleModes(topVisible = false, statusVisible = true) }
-        composeRule.onNodeWithContentDescription("New tab").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("New tab").assertIsDisplayed()
         composeRule.onNodeWithText("New Terminal Tab").assertDoesNotExist()
         composeRule.onNodeWithText("Term").assertIsDisplayed()
     }

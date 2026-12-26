@@ -11,6 +11,7 @@ import com.termux.app.TermuxActivity
 import com.termux.shared.notification.NotificationUtils
 import com.termux.shared.termux.TermuxConstants
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -22,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.lang.ref.WeakReference
 import java.text.SimpleDateFormat
 import java.time.Instant
 import java.time.OffsetDateTime
@@ -203,6 +205,25 @@ internal fun computeDailyBudget(
     )
 }
 
+internal const val POLL_BASE_INTERVAL_MS = 120_000L
+internal const val POLL_MAX_BACKOFF_MS = 1_800_000L
+
+internal fun computePollDelayMs(
+    consecutiveFailures: Int,
+    baseIntervalMs: Long = POLL_BASE_INTERVAL_MS,
+    maxIntervalMs: Long = POLL_MAX_BACKOFF_MS,
+): Long {
+    if (consecutiveFailures <= 0) return baseIntervalMs
+    val shift = consecutiveFailures.coerceAtMost(20)
+    val multiplier = 1L shl shift
+    val scaled = if (baseIntervalMs > maxIntervalMs / multiplier) {
+        maxIntervalMs
+    } else {
+        baseIntervalMs * multiplier
+    }
+    return scaled.coerceIn(baseIntervalMs, maxIntervalMs)
+}
+
 object AntigravityQuotaManager {
     private const val PREFS_NAME = "betermux_agy_quota"
     private const val KEY_TARGET_DAYS = "target_days"
@@ -221,7 +242,16 @@ object AntigravityQuotaManager {
     private val _state = MutableStateFlow(AntigravityQuotaState())
     val state: StateFlow<AntigravityQuotaState> = _state.asStateFlow()
 
+    private val pollingLock = Any()
     private var pollingJob: Job? = null
+    private var pollingScopeRef: WeakReference<CoroutineScope>? = null
+    private var pollingAppContext: Context? = null
+    private var pollingDesired = false
+    private var pollingPaused = false
+    private var pollingGeneration = 0L
+    private var consecutiveFailures = 0
+
+    @Volatile
     private var initialized = false
     private val refreshInFlight = AtomicBoolean(false)
 
@@ -243,24 +273,107 @@ object AntigravityQuotaManager {
 
     fun startPolling(context: Context, scope: CoroutineScope) {
         init(context)
-        if (pollingJob?.isActive == true) return
         val appContext = context.applicationContext
-        pollingJob = scope.launch {
-            while (isActive) {
-                refresh(appContext)
-                delay(120_000L)
+        val jobToStart: Job? = synchronized(pollingLock) {
+            pollingAppContext = appContext
+            pollingDesired = true
+            val sameScope = pollingScopeRef?.get() === scope
+            if (sameScope && pollingJob?.isActive == true && !pollingPaused) {
+                return
             }
+            pollingScopeRef = WeakReference(scope)
+            if (pollingPaused) {
+                cancelPollingJobLocked()
+                return
+            }
+            preparePollingJobLocked(appContext, scope)
+        }
+        jobToStart?.start()
+    }
+
+    fun pausePolling() {
+        synchronized(pollingLock) {
+            pollingPaused = true
+            cancelPollingJobLocked()
         }
     }
 
+    fun resumePolling() {
+        val jobToStart: Job? = synchronized(pollingLock) {
+            pollingPaused = false
+            if (!pollingDesired) return
+            if (pollingJob?.isActive == true) return
+            val ctx = pollingAppContext ?: return
+            val scope = pollingScopeRef?.get() ?: return
+            if (!scope.isActive) return
+            preparePollingJobLocked(ctx, scope)
+        }
+        jobToStart?.start()
+    }
+
     fun stopPolling() {
-        pollingJob?.cancel()
+        synchronized(pollingLock) {
+            pollingDesired = false
+            pollingPaused = false
+            cancelPollingJobLocked()
+            pollingScopeRef = null
+        }
+    }
+
+    private fun preparePollingJobLocked(appContext: Context, scope: CoroutineScope): Job {
+        cancelPollingJobLocked()
+        val gen = ++pollingGeneration
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                while (isActive) {
+                    val active = synchronized(pollingLock) {
+                        gen == pollingGeneration && pollingDesired && !pollingPaused
+                    }
+                    if (!active) break
+                    refreshInternal(appContext, isManual = false)
+                    val delayMs = synchronized(pollingLock) {
+                        if (gen != pollingGeneration || !pollingDesired || pollingPaused) {
+                            -1L
+                        } else {
+                            computePollDelayMs(consecutiveFailures)
+                        }
+                    }
+                    if (delayMs < 0L) break
+                    delay(delayMs)
+                }
+            } finally {
+                synchronized(pollingLock) {
+                    if (gen == pollingGeneration) {
+                        pollingJob = null
+                    }
+                }
+            }
+        }
+        pollingJob = job
+        return job
+    }
+
+    private fun cancelPollingJobLocked() {
+        pollingGeneration++
+        val job = pollingJob
         pollingJob = null
+        job?.cancel()
     }
 
     suspend fun refresh(context: Context) {
+        refreshInternal(context, isManual = true)
+    }
+
+    private suspend fun refreshInternal(context: Context, isManual: Boolean): Boolean {
         init(context)
-        if (!refreshInFlight.compareAndSet(false, true)) return
+        if (isManual) {
+            synchronized(pollingLock) {
+                consecutiveFailures = 0
+            }
+        }
+        if (!refreshInFlight.compareAndSet(false, true)) return false
+        var succeeded = false
+        var cancelled = false
         try {
             val agyBin = findAgyBinary()
             if (agyBin == null) {
@@ -270,7 +383,7 @@ object AntigravityQuotaManager {
                     isLoggedIn = false,
                     errorMessage = "agy CLI not found in ~/.local/bin or \$PREFIX/bin"
                 )
-                return
+                return false
             }
 
             _state.value = _state.value.copy(isLoading = true, isCliInstalled = true, errorMessage = null)
@@ -284,6 +397,7 @@ object AntigravityQuotaManager {
                     val parsed = parseAgyUsageJson(output)
                     parsed.fold(
                         onSuccess = { groups ->
+                            succeeded = true
                             val budget = recalculateAndPersist(context, groups)
                             _state.value = _state.value.copy(
                                 isLoading = false,
@@ -317,7 +431,17 @@ object AntigravityQuotaManager {
                     )
                 }
             )
+            return succeeded
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            cancelled = true
+            _state.value = _state.value.copy(isLoading = false)
+            throw e
         } finally {
+            if (!cancelled) {
+                synchronized(pollingLock) {
+                    consecutiveFailures = if (succeeded) 0 else (consecutiveFailures + 1).coerceAtMost(20)
+                }
+            }
             refreshInFlight.set(false)
         }
     }

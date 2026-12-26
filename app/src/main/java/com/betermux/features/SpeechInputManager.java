@@ -64,17 +64,19 @@ public class SpeechInputManager {
             @Override public void onRmsChanged(float rmsdB) {}
             @Override public void onBufferReceived(byte[] buffer) {}
             @Override public void onEndOfSpeech() {
-                mIsListening = false;
-                if (mCallback != null) mCallback.onListeningStopped();
+                finishListening(true);
             }
             @Override public void onError(int error) {
-                mIsListening = false;
+                finishListening(true);
                 String msg = speechErrorToString(error);
                 Log.e(TAG, "Speech error: " + msg);
                 if (mCallback != null) mCallback.onError(msg);
             }
             @Override public void onResults(Bundle results) {
-                ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                finishListening(true);
+                ArrayList<String> matches = results != null
+                    ? results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    : null;
                 if (matches != null && !matches.isEmpty()) {
                     String text = matches.get(0);
                     Log.d(TAG, "Speech result: " + text);
@@ -92,13 +94,35 @@ public class SpeechInputManager {
         intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
         intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak a command...");
 
-        mSpeechRecognizer.startListening(intent);
+        try {
+            mSpeechRecognizer.startListening(intent);
+        } catch (Exception e) {
+            finishListening(true);
+            String msg = e.getMessage() != null ? e.getMessage() : "Failed to start speech recognition";
+            Log.e(TAG, "startListening failed: " + msg, e);
+            if (mCallback != null) mCallback.onError(msg);
+        }
     }
 
     public void stopListening() {
         if (mSpeechRecognizer != null && mIsListening) {
             mSpeechRecognizer.stopListening();
-            mIsListening = false;
+        }
+        finishListening(true);
+    }
+
+    public void cancel() {
+        if (mSpeechRecognizer != null) {
+            mSpeechRecognizer.cancel();
+        }
+        finishListening(true);
+    }
+
+    private void finishListening(boolean notifyStopped) {
+        boolean wasListening = mIsListening;
+        mIsListening = false;
+        if (notifyStopped && wasListening && mCallback != null) {
+            mCallback.onListeningStopped();
         }
     }
 

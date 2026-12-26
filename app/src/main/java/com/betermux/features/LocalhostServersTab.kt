@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,13 +43,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -66,13 +68,16 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import com.betermux.compose.BeTermuxComposeTheme
 import com.betermux.theme.LocalWarpPalette
 import com.betermux.theme.WarpBackground
 import com.betermux.theme.WarpCard
-import com.betermux.theme.WarpTopBar
+import com.betermux.theme.WarpRadius
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -81,6 +86,21 @@ import java.util.function.Consumer
 import java.util.function.Supplier
 
 object LocalhostServersBridge {
+    private val visibilityStates = java.util.WeakHashMap<ComposeView, androidx.compose.runtime.MutableState<Boolean>>()
+
+    @JvmStatic
+    fun setVisible(composeView: ComposeView?, visible: Boolean) {
+        if (composeView == null) return
+        val state = synchronized(visibilityStates) { visibilityStates[composeView] }
+        state?.value = visible
+    }
+
+    @JvmStatic
+    fun detach(composeView: ComposeView?) {
+        if (composeView == null) return
+        synchronized(visibilityStates) { visibilityStates.remove(composeView) }
+    }
+
     @JvmStatic
     fun attachTo(
         composeView: ComposeView,
@@ -91,6 +111,8 @@ object LocalhostServersBridge {
         onStartServer: BiConsumer<String, Int>? = null,
         defaultProjectPath: Supplier<String>? = null,
     ) {
+        val visibleState = mutableStateOf(true)
+        synchronized(visibilityStates) { visibilityStates[composeView] = visibleState }
         composeView.setContent {
             BeTermuxComposeTheme(context) {
                 LocalhostServersTab(
@@ -99,6 +121,7 @@ object LocalhostServersBridge {
                     onClose = onClose?.let { cb -> { cb.run() } },
                     onStartServer = onStartServer?.let { cb -> { path, port -> cb.accept(path, port) } },
                     defaultProjectPath = defaultProjectPath?.let { sup -> { sup.get() } },
+                    isVisible = visibleState.value,
                 )
             }
         }
@@ -118,12 +141,17 @@ fun LocalhostServersTab(
     onClose: (() -> Unit)? = null,
     onStartServer: ((String, Int) -> Unit)? = null,
     defaultProjectPath: (() -> String)? = null,
+    isVisible: Boolean = true,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     var servers by remember { mutableStateOf<List<LocalhostServerManager.LocalhostServer>>(emptyList()) }
-    var refreshing by remember { mutableStateOf(true) }
+    var isManualRefreshing by remember { mutableStateOf(false) }
+    var isAutoRefreshing by remember { mutableStateOf(false) }
+    var hasLoadedOnce by remember { mutableStateOf(false) }
     var stoppingPort by remember { mutableStateOf<Int?>(null) }
+    var serverToStop by remember { mutableStateOf<LocalhostServerManager.LocalhostServer?>(null) }
     var scanError by remember { mutableStateOf<String?>(null) }
     val palette = LocalWarpPalette.current
     var showStartDialog by remember { mutableStateOf(false) }
@@ -134,69 +162,120 @@ fun LocalhostServersTab(
     var editingWorkspace by remember { mutableStateOf<ProjectWorkspace?>(null) }
     var editingPortText by remember { mutableStateOf("") }
 
-    suspend fun reload() {
-        refreshing = true
-        scanError = null
+    suspend fun reload(isManual: Boolean) {
+        if (isManual) {
+            if (isManualRefreshing) return
+            isManualRefreshing = true
+            scanError = null
+        } else {
+            if (isManualRefreshing || isAutoRefreshing) return
+            isAutoRefreshing = true
+            if (!hasLoadedOnce) scanError = null
+        }
         try {
             val latest = withContext(Dispatchers.IO) { LocalhostServerManager.scanServers() }
             servers = latest
+            scanError = null
             onServersChanged?.invoke(latest)
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             scanError = e.message ?: "Failed to scan servers"
         } finally {
-            refreshing = false
+            hasLoadedOnce = true
+            if (isManual) {
+                isManualRefreshing = false
+            } else {
+                isAutoRefreshing = false
+            }
         }
     }
 
-    DisposableEffect(Unit) {
-        val job = scope.launch {
+    LaunchedEffect(isVisible, lifecycleOwner) {
+        if (!isVisible) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             while (true) {
-                reload()
+                reload(isManual = false)
                 delay(2500L)
             }
         }
-        onDispose { job.cancel() }
     }
 
     WarpBackground(modifier = Modifier.fillMaxSize()) {
         Column(modifier = Modifier.fillMaxSize()) {
-            WarpTopBar(
-                title = "Localhost",
-                subtitle = if (servers.isEmpty()) "No active servers" else "${servers.size} live",
-                actions = {
-                    if (onStartServer != null) {
-                        IconButton(
-                            onClick = {
-                                val base = defaultProjectPath?.invoke() ?: ""
-                                startPath = base
-                                val remembered = BeTermuxSettings.getLocalhostPort(context, base)
-                                startPort = (if (remembered > 0) remembered else 8000).toString()
-                                showStartDialog = true
-                            },
-                        ) {
-                            Icon(Icons.Filled.Add, contentDescription = "Start localhost server")
-                        }
-                    }
-                    IconButton(
-                        onClick = { scope.launch { reload() } },
-                        enabled = !refreshing,
+            // Embedded header without statusBarsPadding(): activity_termux.xml owns root window insets.
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = palette.surface,
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (refreshing && servers.isEmpty()) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(18.dp),
-                                strokeWidth = 2.dp,
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(horizontal = 4.dp),
+                        ) {
+                            Text(
+                                text = "Localhost",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = palette.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
-                        } else {
-                            Icon(Icons.Filled.Refresh, contentDescription = "Refresh servers")
+                            Text(
+                                text = if (servers.isEmpty()) "No active servers" else "${servers.size} live",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (onStartServer != null) {
+                                IconButton(
+                                    onClick = {
+                                        val base = defaultProjectPath?.invoke() ?: ""
+                                        startPath = base
+                                        val remembered = BeTermuxSettings.getLocalhostPort(context, base)
+                                        startPort = (if (remembered > 0) remembered else 8000).toString()
+                                        showStartDialog = true
+                                    },
+                                ) {
+                                    Icon(Icons.Filled.Add, contentDescription = "Start localhost server")
+                                }
+                            }
+                            IconButton(
+                                onClick = { scope.launch { reload(isManual = true) } },
+                                enabled = !isManualRefreshing,
+                            ) {
+                                if (isManualRefreshing) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                } else {
+                                    Icon(Icons.Filled.Refresh, contentDescription = "Refresh servers")
+                                }
+                            }
+                            if (onClose != null) {
+                                IconButton(onClick = onClose) {
+                                    Icon(Icons.Filled.Close, contentDescription = "Close tab")
+                                }
+                            }
                         }
                     }
-                    if (onClose != null) {
-                        IconButton(onClick = onClose) {
-                            Icon(Icons.Filled.Close, contentDescription = "Close tab")
-                        }
-                    }
-                },
-            )
+                    HorizontalDivider(thickness = 1.dp, color = palette.borderSubtle)
+                }
+            }
 
             Box(
                 modifier = Modifier
@@ -234,13 +313,13 @@ fun LocalhostServersTab(
                             )
                             Spacer(Modifier.height(14.dp))
                             Button(
-                                onClick = { scope.launch { reload() } },
-                                enabled = !refreshing,
+                                onClick = { scope.launch { reload(isManual = true) } },
+                                enabled = !isManualRefreshing,
                             ) {
                                 Text("Retry")
                             }
                         }
-                    } else if (servers.isEmpty() && workspaceState.workspaces.isEmpty() && !refreshing) {
+                    } else if (servers.isEmpty() && workspaceState.workspaces.isEmpty() && hasLoadedOnce && !isManualRefreshing) {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -328,6 +407,15 @@ fun LocalhostServersTab(
                                                         ),
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     )
+                                                } else {
+                                                    Text(
+                                                        "unattributed",
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontSize = 10.sp,
+                                                        ),
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
                                                 }
                                             }
                                             if (server.commandLine.isNotBlank()) {
@@ -361,35 +449,14 @@ fun LocalhostServersTab(
                                         }
                                         Spacer(Modifier.width(6.dp))
                                         Button(
-                                            enabled = !isStopping,
-                                            onClick = {
-                                                stoppingPort = server.port
-                                                scope.launch {
-                                                    val stopped = withContext(Dispatchers.IO) {
-                                                        LocalhostServerManager.stopServer(server)
-                                                    }
-                                                    stoppingPort = null
-                                                    if (stopped) {
-                                                        Toast.makeText(
-                                                            context,
-                                                            "Stopped :${server.port} (${server.processName})",
-                                                            Toast.LENGTH_SHORT,
-                                                        ).show()
-                                                        delay(180L)
-                                                        reload()
-                                                    } else {
-                                                        Toast.makeText(
-                                                            context,
-                                                            "Could not find PID for :${server.port}",
-                                                            Toast.LENGTH_SHORT,
-                                                        ).show()
-                                                    }
-                                                }
-                                            },
-                                            shape = RoundedCornerShape(10.dp),
+                                            enabled = !isStopping && server.isKillable,
+                                            onClick = { serverToStop = server },
+                                            shape = RoundedCornerShape(WarpRadius.md),
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = palette.error.copy(alpha = 0.22f),
                                                 contentColor = palette.error,
+                                                disabledContainerColor = palette.surfaceInteractive,
+                                                disabledContentColor = palette.textMuted,
                                             ),
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                             modifier = Modifier.height(34.dp),
@@ -415,7 +482,7 @@ fun LocalhostServersTab(
                                         modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp),
                                     )
                                 }
-                                items(workspaceState.workspaces, key = { "ws_${it.id}_$portConfigVersion" }) { ws ->
+                                items(workspaceState.workspaces, key = { "ws_${it.id}" }) { ws ->
                                     val assignedPort = remember(ws.rootPath, portConfigVersion) {
                                         BeTermuxSettings.getLocalhostPort(context, ws.rootPath)
                                     }
@@ -519,6 +586,96 @@ fun LocalhostServersTab(
                 }
             }
 
+            serverToStop?.let { target ->
+                val dialogShape = RoundedCornerShape(WarpRadius.lg)
+                val buttonShape = RoundedCornerShape(WarpRadius.md)
+                AlertDialog(
+                    onDismissRequest = { serverToStop = null },
+                    shape = dialogShape,
+                    containerColor = palette.surfaceElevated,
+                    titleContentColor = palette.textPrimary,
+                    textContentColor = palette.textSecondary,
+                    title = {
+                        Text(
+                            "Stop server on :${target.port}?",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "Process: ${target.processName}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = palette.textPrimary,
+                            )
+                            Text(
+                                "PID: ${target.pid ?: "unknown"}  ·  Port: ${target.port}",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                ),
+                                color = palette.textSecondary,
+                            )
+                            if (target.commandLine.isNotBlank()) {
+                                Text(
+                                    target.commandLine,
+                                    style = MaterialTheme.typography.bodySmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                    ),
+                                    color = palette.textSecondary,
+                                    maxLines = 3,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            shape = buttonShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            ),
+                            onClick = {
+                                serverToStop = null
+                                stoppingPort = target.port
+                                scope.launch {
+                                    val stopped = withContext(Dispatchers.IO) {
+                                        LocalhostServerManager.stopServer(target)
+                                    }
+                                    stoppingPort = null
+                                    if (stopped) {
+                                        Toast.makeText(
+                                            context,
+                                            "Stopped :${target.port} (${target.processName})",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                        delay(180L)
+                                        reload(isManual = true)
+                                    } else {
+                                        Toast.makeText(
+                                            context,
+                                            "Could not stop :${target.port} (process changed or exited)",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            },
+                        ) {
+                            Text("Stop Server")
+                        }
+                    },
+                    dismissButton = {
+                        FilledTonalButton(
+                            shape = buttonShape,
+                            onClick = { serverToStop = null },
+                        ) {
+                            Text("Cancel")
+                        }
+                    },
+                )
+            }
             if (showStartDialog && onStartServer != null) {
                 val portNum = startPort.toIntOrNull()
                 val valid = startPath.isNotBlank() && portNum != null && portNum in 1024..65535

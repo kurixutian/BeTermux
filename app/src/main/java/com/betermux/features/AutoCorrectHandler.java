@@ -1,146 +1,127 @@
 package com.betermux.features;
 
 import android.content.Context;
-import android.util.Log;
-import android.view.textservice.SpellCheckerSession;
-import android.view.textservice.SuggestionsInfo;
-import android.view.textservice.TextInfo;
-import android.view.textservice.TextServicesManager;
 
-import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
 /**
- * Handles auto-correct and command suggestions for BeTermux.
- * Provides two layers: common shell command corrections + Android spell checker.
+ * Handles shell command typo corrections and pending suggestion safety state for BeTermux.
  */
-public class AutoCorrectHandler implements SpellCheckerSession.SpellCheckerSessionListener {
+public class AutoCorrectHandler {
 
-    private static final String TAG = "AutoCorrectHandler";
-
-    public interface SuggestionCallback {
-        void onSuggestions(List<String> suggestions, String originalWord);
-    }
-
-    private final Context mContext;
-    private SpellCheckerSession mSpellCheckerSession;
-    private SuggestionCallback mCallback;
     private boolean mEnabled = true;
 
-    // Common shell command corrections
-    private static final Map<String, String> COMMAND_CORRECTIONS = new HashMap<String, String>() {{
-        put("sl", "ls");
-        put("lsa", "ls -a");
-        put("lsl", "ls -l");
-        put("grpe", "grep");
-        put("gerp", "grep");
-        put("rn", "rm");
-        put("mdkir", "mkdir");
-        put("mkidr", "mkdir");
-        put("cta", "cat");
-        put("ehco", "echo");
-        put("ecoh", "echo");
-        put("pyhton", "python");
-        put("pytohn", "python");
-        put("pythno", "python");
-        put("pyhton3", "python3");
-        put("gti", "git");
-        put("got", "git");
-        put("suod", "sudo");
-        put("sduo", "sudo");
-        put("apt-ge", "apt-get");
-        put("apt-gt", "apt-get");
-        put("apg-get", "apt-get");
-        put("pck", "pkg");
-        put("pkc", "pkg");
-        put("namo", "nano");
-        put("naon", "nano");
-        put("fim", "vim");
-        put("vi m", "vim");
-        put("sssh", "ssh");
-        put("scp ", "scp");
-        put("wgte", "wget");
-        put("wgeet", "wget");
-        put("curll", "curl");
-        put("curlk", "curl");
-        put("pythin", "python");
-        put("exti", "exit");
-        put("exitt", "exit");
-        put("clrea", "clear");
-        put("celar", "clear");
-        put("clar", "clear");
-        put("histyory", "history");
-        put("histroy", "history");
-        put("chnmod", "chmod");
-        put("chmo", "chmod");
-        put("chonw", "chown");
-        put("cdown", "chown");
-        put("fild", "find");
-        put("finf", "find");
-        put("pwn", "pwd");
-        put("pd", "pwd");
-        put("pdw", "pwd");
-        put("mkae", "make");
-        put("amke", "make");
-        put("isntall", "install");
-        put("insatl", "install");
-        put("unzip-", "unzip");
-        put("unzpi", "unzip");
-        put("souce", "source");
-        put("soruce", "source");
-        put("export-", "export");
-        put("expor", "export");
-        put("alais", "alias");
-        put("ailas", "alias");
-        put("whcih", "which");
-        put("wihch", "which");
-        put("touhc", "touch");
-        put("tuoch", "touch");
-        put("clea", "clear");
-        put("claer", "clear");
-        put("sud0", "sudo");
-        put("sduo", "sudo");
-        put("suod", "sudo");
-        put("aptget", "apt-get");
-        put("apt-p", "apt-cache");
-        put("pkg-", "pkg");
-        put("pk-", "pkg");
-        put("chmo", "chmod");
-        put("chmox", "chmod +x");
-        put("chomd", "chmod");
-    }};
+    // Pending suggestion tracking so callers (e.g. TermuxActivity.applyAutocorrect) never delete
+    // newly typed text after the user keeps typing past the suggested token.
+    private String mPendingOriginal;
+    private String mPendingCorrection;
+    private long mPendingGeneration = 0L;
+    private int mCharsAfterSuggestion = 0;
+    private boolean mPendingValid = false;
 
-    public AutoCorrectHandler(Context context) {
-        mContext = context;
-        initSpellChecker();
+    // Common shell command corrections (dangerous/ambiguous mappings removed: rn, sl, got).
+    private static final Map<String, String> COMMAND_CORRECTIONS;
+    static {
+        Map<String, String> map = new HashMap<>();
+        map.put("lsa", "ls -a");
+        map.put("lsl", "ls -l");
+        map.put("grpe", "grep");
+        map.put("gerp", "grep");
+        map.put("mdkir", "mkdir");
+        map.put("mkidr", "mkdir");
+        map.put("cta", "cat");
+        map.put("ehco", "echo");
+        map.put("ecoh", "echo");
+        map.put("pyhton", "python");
+        map.put("pytohn", "python");
+        map.put("pythno", "python");
+        map.put("pyhton3", "python3");
+        map.put("gti", "git");
+        map.put("suod", "sudo");
+        map.put("sduo", "sudo");
+        map.put("apt-ge", "apt-get");
+        map.put("apt-gt", "apt-get");
+        map.put("apg-get", "apt-get");
+        map.put("pck", "pkg");
+        map.put("pkc", "pkg");
+        map.put("namo", "nano");
+        map.put("naon", "nano");
+        map.put("fim", "vim");
+        map.put("sssh", "ssh");
+        map.put("wgte", "wget");
+        map.put("wgeet", "wget");
+        map.put("curll", "curl");
+        map.put("curlk", "curl");
+        map.put("pythin", "python");
+        map.put("exti", "exit");
+        map.put("exitt", "exit");
+        map.put("clrea", "clear");
+        map.put("celar", "clear");
+        map.put("clar", "clear");
+        map.put("histyory", "history");
+        map.put("histroy", "history");
+        map.put("chnmod", "chmod");
+        map.put("chmo", "chmod");
+        map.put("chonw", "chown");
+        map.put("cdown", "chown");
+        map.put("fild", "find");
+        map.put("finf", "find");
+        map.put("pwn", "pwd");
+        map.put("pd", "pwd");
+        map.put("pdw", "pwd");
+        map.put("mkae", "make");
+        map.put("amke", "make");
+        map.put("isntall", "install");
+        map.put("insatl", "install");
+        map.put("unzip-", "unzip");
+        map.put("unzpi", "unzip");
+        map.put("souce", "source");
+        map.put("soruce", "source");
+        map.put("export-", "export");
+        map.put("expor", "export");
+        map.put("alais", "alias");
+        map.put("ailas", "alias");
+        map.put("whcih", "which");
+        map.put("wihch", "which");
+        map.put("touhc", "touch");
+        map.put("tuoch", "touch");
+        map.put("clea", "clear");
+        map.put("claer", "clear");
+        map.put("sud0", "sudo");
+        map.put("aptget", "apt-get");
+        map.put("apt-p", "apt-cache");
+        map.put("pkg-", "pkg");
+        map.put("pk-", "pkg");
+        map.put("chmox", "chmod +x");
+        map.put("chomd", "chmod");
+        COMMAND_CORRECTIONS = Collections.unmodifiableMap(map);
     }
 
-    private void initSpellChecker() {
-        try {
-            TextServicesManager tsm = (TextServicesManager)
-                mContext.getSystemService(Context.TEXT_SERVICES_MANAGER_SERVICE);
-            if (tsm != null) {
-                mSpellCheckerSession = tsm.newSpellCheckerSession(null, Locale.getDefault(), this, true);
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "Spell checker unavailable: " + e.getMessage());
-        }
+    public AutoCorrectHandler(Context context) {
+        // Context retained only in signature for backwards compatibility; no spell checker session.
+    }
+
+    /**
+     * Returns true when the given code point separates shell commands so the next token starts
+     * in command position ({@code ;}, {@code |}, {@code &}, {@code \n}, {@code \r}).
+     */
+    public static boolean isCommandPositionSeparator(int codePoint) {
+        return codePoint == ';' || codePoint == '|' || codePoint == '&'
+            || codePoint == '\n' || codePoint == '\r';
     }
 
     public void setEnabled(boolean enabled) {
         mEnabled = enabled;
+        if (!enabled) {
+            invalidatePending();
+        }
     }
 
     public boolean isEnabled() {
         return mEnabled;
-    }
-
-    public void setCallback(SuggestionCallback callback) {
-        mCallback = callback;
     }
 
     /**
@@ -148,7 +129,15 @@ public class AutoCorrectHandler implements SpellCheckerSession.SpellCheckerSessi
      * @return corrected command or null if no correction available.
      */
     public String getCommandCorrection(String input) {
-        if (!mEnabled || input == null || input.trim().isEmpty()) return null;
+        return getCommandCorrection(input, true);
+    }
+
+    /**
+     * Check if a token in command position has a known correction and return it.
+     * Returns {@code null} when {@code inCommandPosition} is {@code false} (e.g. arguments).
+     */
+    public String getCommandCorrection(String input, boolean inCommandPosition) {
+        if (!mEnabled || !inCommandPosition || input == null || input.trim().isEmpty()) return null;
         String trimmed = input.trim().toLowerCase(Locale.ROOT);
         // Check the first word (the command itself)
         String[] parts = trimmed.split("\\s+", 2);
@@ -161,36 +150,74 @@ public class AutoCorrectHandler implements SpellCheckerSession.SpellCheckerSessi
     }
 
     /**
-     * Get all possible suggestions for a word using the spell checker.
+     * Records a newly offered suggestion and bumps the generation counter.
      */
-    public void getSuggestions(String word) {
-        if (!mEnabled || mSpellCheckerSession == null) return;
-        mSpellCheckerSession.getSuggestions(new TextInfo(word), 5);
+    public synchronized void setPendingSuggestion(String original, String correction) {
+        mPendingOriginal = original;
+        mPendingCorrection = correction;
+        mCharsAfterSuggestion = 0;
+        mPendingValid = mEnabled
+            && original != null && !original.isEmpty()
+            && correction != null && !correction.equals(original);
+        mPendingGeneration++;
     }
 
-    @Override
-    public void onGetSuggestions(SuggestionsInfo[] results) {
-        if (results == null || mCallback == null) return;
-        for (SuggestionsInfo info : results) {
-            if (info != null && info.getSuggestionsCount() > 0) {
-                List<String> suggestions = new ArrayList<>();
-                for (int i = 0; i < info.getSuggestionsCount(); i++) {
-                    suggestions.add(info.getSuggestionAt(i));
-                }
-                // Merge with any command corrections
-                String orig = suggestions.isEmpty() ? "" : suggestions.get(0);
-                mCallback.onSuggestions(suggestions, orig);
-            }
+    /**
+     * Marks that the user typed or deleted input after the pending suggestion was shown,
+     * invalidating it so applying the suggestion cannot erase subsequent input.
+     */
+    public synchronized void onCharacterAfterSuggestion() {
+        if (mPendingValid || mPendingOriginal != null) {
+            mCharsAfterSuggestion++;
+            mPendingValid = false;
         }
     }
 
-    @Override
-    public void onGetSentenceSuggestions(android.view.textservice.SentenceSuggestionsInfo[] results) {}
+    /**
+     * Clears and invalidates any pending suggestion.
+     */
+    public synchronized void invalidatePending() {
+        mPendingOriginal = null;
+        mPendingCorrection = null;
+        mCharsAfterSuggestion = 0;
+        mPendingValid = false;
+        mPendingGeneration++;
+    }
+
+    public synchronized boolean isPendingValid() {
+        return mEnabled
+            && mPendingValid
+            && mCharsAfterSuggestion == 0
+            && mPendingOriginal != null
+            && mPendingCorrection != null;
+    }
+
+    public synchronized String getPendingOriginal() {
+        return mPendingOriginal;
+    }
+
+    public synchronized String getPendingCorrection() {
+        return mPendingCorrection;
+    }
+
+    public synchronized int getCharsAfterSuggestion() {
+        return mCharsAfterSuggestion;
+    }
+
+    public synchronized long getPendingGeneration() {
+        return mPendingGeneration;
+    }
+
+    /**
+     * Exact number of DEL characters required to remove the pending original token plus its
+     * trailing space, or {@code 0} if the pending suggestion is no longer valid.
+     */
+    public synchronized int getPendingDeleteCount() {
+        if (!isPendingValid()) return 0;
+        return mPendingOriginal.codePointCount(0, mPendingOriginal.length()) + 1;
+    }
 
     public void destroy() {
-        if (mSpellCheckerSession != null) {
-            mSpellCheckerSession.close();
-            mSpellCheckerSession = null;
-        }
+        invalidatePending();
     }
 }

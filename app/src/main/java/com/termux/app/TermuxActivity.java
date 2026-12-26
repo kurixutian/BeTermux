@@ -342,6 +342,18 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     }
 
     private final android.os.Handler mTabStatusHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final java.util.concurrent.ExecutorService mTabStatusExecutor =
+        java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "betermux-tab-status");
+            t.setDaemon(true);
+            return t;
+        });
+    private final java.util.concurrent.atomic.AtomicBoolean mTabStatusScanInFlight =
+        new java.util.concurrent.atomic.AtomicBoolean(false);
+    private volatile boolean mTabStatusRescanPending = false;
+    private volatile long mLastTabStatusScanMs = 0L;
+    private static final long TAB_STATUS_THROTTLE_MS = 500L;
+    private final Runnable mTabStatusRescanRunnable = this::refreshTabStatusDots;
     private final Runnable mTabStatusCheckRunnable = new Runnable() {
         @Override
         public void run() {
@@ -611,6 +623,8 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mTermuxTerminalViewClient != null)
             mTermuxTerminalViewClient.onStart();
 
+        AntigravityQuotaManager.INSTANCE.resumePolling();
+
         // Coming back to BeTermux reopens a deck the user closed. Not in onResume(): the Duo
         // pauses/resumes this activity whenever focus moves between its two screens.
         DeckBridge.setUserHidden(false);
@@ -634,11 +648,10 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mIsInvalidState) return;
         mRestoreImeOnFocusRegain = false;
 
-        // Re-apply extra keys settings when returning from Settings
-        ViewPager vp = getTerminalToolbarViewPager();
-        if (vp != null) {
-            vp.setVisibility(com.betermux.features.BeTermuxSettings.isExtraKeysVisible(this)
-                ? View.VISIBLE : View.GONE);
+        // Re-apply extra keys settings when returning from Settings (auto-hidden on non-terminal tabs)
+        syncExtraKeysVisibility();
+        if (mIsLocalhostTabActive && mLocalhostTabContainer != null) {
+            LocalhostServersBridge.setVisible(mLocalhostTabContainer, true);
         }
 
         if (mTermuxTerminalSessionActivityClient != null)
@@ -808,8 +821,15 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mIsInvalidState) return;
 
         mTabStatusHandler.removeCallbacks(mTabStatusCheckRunnable);
+        mTabStatusHandler.removeCallbacks(mTabStatusRescanRunnable);
+        mTabStatusRescanPending = false;
 
         mIsVisible = false;
+
+        AntigravityQuotaManager.INSTANCE.pausePolling();
+        if (mLocalhostTabContainer != null) {
+            LocalhostServersBridge.setVisible(mLocalhostTabContainer, false);
+        }
 
 
         if (mTermuxTerminalSessionActivityClient != null)
@@ -848,6 +868,10 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mAutoCorrectHandler != null) { mAutoCorrectHandler.destroy(); mAutoCorrectHandler = null; }
         AntigravityQuotaManager.INSTANCE.stopPolling();
         mTabStatusHandler.removeCallbacksAndMessages(null);
+        mTabStatusExecutor.shutdownNow();
+        if (mLocalhostTabContainer != null) {
+            LocalhostServersBridge.detach(mLocalhostTabContainer);
+        }
 
         for (BrowserTab tab : mOpenBrowserTabs) {
             if (tab.view != null) {
@@ -1048,9 +1072,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         ViewGroup.LayoutParams layoutParams = terminalToolbarViewPager.getLayoutParams();
         mTerminalToolbarDefaultHeight = layoutParams.height;
 
-        if (com.betermux.features.BeTermuxSettings.isExtraKeysVisible(this)) {
-            terminalToolbarViewPager.setVisibility(View.VISIBLE);
-        }
+        syncExtraKeysVisibility();
         setTerminalToolbarHeight();
 
         String savedTextInput = null;
@@ -1072,14 +1094,30 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         terminalToolbarViewPager.setLayoutParams(layoutParams);
     }
 
+    private void syncExtraKeysVisibility() {
+        final ViewPager terminalToolbarViewPager = getTerminalToolbarViewPager();
+        if (terminalToolbarViewPager == null) return;
+        boolean prefVisible = com.betermux.features.BeTermuxSettings.isExtraKeysVisible(this);
+        if (mPreferences != null && mPreferences.shouldShowTerminalToolbar() != prefVisible) {
+            mPreferences.setShowTerminalToolbar(prefVisible);
+        }
+        boolean shouldShow = prefVisible && !isOverlayTabActive();
+        terminalToolbarViewPager.setVisibility(shouldShow ? View.VISIBLE : View.GONE);
+    }
+
     public void toggleTerminalToolbar() {
         final ViewPager terminalToolbarViewPager = getTerminalToolbarViewPager();
         if (terminalToolbarViewPager == null) return;
 
-        final boolean showNow = mPreferences.toogleShowTerminalToolbar();
+        final boolean showNow = !com.betermux.features.BeTermuxSettings.isExtraKeysVisible(this);
+        com.betermux.features.BeTermuxSettings.set(this, com.betermux.features.BeTermuxSettings.KEY_EXTRA_KEYS_VISIBLE, showNow);
+        if (mPreferences != null) {
+            mPreferences.setShowTerminalToolbar(showNow);
+        }
         Logger.showToast(this, (showNow ? getString(R.string.msg_enabling_terminal_toolbar) : getString(R.string.msg_disabling_terminal_toolbar)), true);
-        terminalToolbarViewPager.setVisibility(showNow ? View.VISIBLE : View.GONE);
-        if (showNow && isTerminalToolbarTextInputViewSelected()) {
+        final boolean visibleNow = showNow && !isOverlayTabActive();
+        terminalToolbarViewPager.setVisibility(visibleNow ? View.VISIBLE : View.GONE);
+        if (visibleNow && isTerminalToolbarTextInputViewSelected()) {
             // Focus the text input view if just revealed.
             findViewById(R.id.terminal_toolbar_text_input).requestFocus();
         }
@@ -1315,6 +1353,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
             @Override
             public void onRenameTerminalTab(@NonNull String handle) {
+                if (!BeTermuxSettings.isSessionRenameEnabled(TermuxActivity.this)) return;
                 TerminalSession session = findTerminalSessionByHandle(handle);
                 if (session != null && mTermuxTerminalSessionActivityClient != null) {
                     mTermuxTerminalSessionActivityClient.renameSession(session);
@@ -1529,49 +1568,109 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     }
 
     public void refreshTabStatusDots() {
-        if (mChromeController == null) return;
-        List<TermuxSession> sessions = getVisibleTermuxSessions();
-        int capacity = sessions.size() + mOpenBrowserTabs.size() + mOpenFileTabs.size() + 1;
-        List<String> keys = new ArrayList<>(capacity);
-        List<Integer> statusList = new ArrayList<>(capacity);
-        List<Integer> progressList = new ArrayList<>(capacity);
-
-        for (TermuxSession ts : sessions) {
-            if (ts == null || ts.getTerminalSession() == null) continue;
-            TerminalSession session = ts.getTerminalSession();
-            int status = getTerminalSessionStatus(session);
-            int progress = (status == TAB_STATUS_PROCESSING) ? 45 : 0;
-            keys.add("term_" + session.mHandle);
-            statusList.add(status);
-            progressList.add(progress);
+        if (mChromeController == null || mIsInvalidState || isDestroyed() || isFinishing()) return;
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            runOnUiThread(this::refreshTabStatusDots);
+            return;
         }
+        long now = android.os.SystemClock.elapsedRealtime();
+        long elapsed = now - mLastTabStatusScanMs;
+        if (mLastTabStatusScanMs > 0L && elapsed < TAB_STATUS_THROTTLE_MS) {
+            if (!mTabStatusRescanPending) {
+                mTabStatusRescanPending = true;
+                mTabStatusHandler.removeCallbacks(mTabStatusRescanRunnable);
+                mTabStatusHandler.postDelayed(mTabStatusRescanRunnable, TAB_STATUS_THROTTLE_MS - elapsed);
+            }
+            return;
+        }
+        if (!mTabStatusScanInFlight.compareAndSet(false, true)) {
+            mTabStatusRescanPending = true;
+            return;
+        }
+        mTabStatusRescanPending = false;
+        mTabStatusHandler.removeCallbacks(mTabStatusRescanRunnable);
 
+        // Snapshot UI-owned collections on the main thread before scanning /proc off-thread.
+        final List<TerminalSession> sessionSnapshots = new ArrayList<>();
+        for (TermuxSession ts : getVisibleTermuxSessions()) {
+            if (ts != null && ts.getTerminalSession() != null) {
+                sessionSnapshots.add(ts.getTerminalSession());
+            }
+        }
+        final List<String> browserKeys = new ArrayList<>(mOpenBrowserTabs.size());
+        final List<Integer> browserStatuses = new ArrayList<>(mOpenBrowserTabs.size());
+        final List<Integer> browserProgresses = new ArrayList<>(mOpenBrowserTabs.size());
         for (BrowserTab bTab : mOpenBrowserTabs) {
-            keys.add("browser_" + bTab.id);
-            statusList.add(bTab.status);
-            progressList.add(bTab.progress);
+            browserKeys.add("browser_" + bTab.id);
+            browserStatuses.add(bTab.status);
+            browserProgresses.add(bTab.progress);
         }
-
+        final List<String> fileKeys = new ArrayList<>(mOpenFileTabs.size());
+        final List<Integer> fileStatuses = new ArrayList<>(mOpenFileTabs.size());
         for (FileTab fileTab : mOpenFileTabs) {
-            keys.add("file_" + fileTab.path);
-            statusList.add(fileTab.status);
-            progressList.add(0);
+            fileKeys.add("file_" + fileTab.path);
+            fileStatuses.add(fileTab.status);
         }
+        final boolean hasLocalhost = mHasLocalhostTab || (mLiveServers != null && !mLiveServers.isEmpty());
+        final int localhostStatus = (mLiveServers == null || mLiveServers.isEmpty()) ? TAB_STATUS_STANDBY : TAB_STATUS_FINISHED;
 
-        if (mHasLocalhostTab || (mLiveServers != null && !mLiveServers.isEmpty())) {
-            keys.add("localhost");
-            statusList.add((mLiveServers == null || mLiveServers.isEmpty()) ? TAB_STATUS_STANDBY : TAB_STATUS_FINISHED);
-            progressList.add(0);
-        }
+        try {
+            mTabStatusExecutor.execute(() -> {
+                try {
+                    int capacity = sessionSnapshots.size() + browserKeys.size() + fileKeys.size() + 1;
+                    List<String> keys = new ArrayList<>(capacity);
+                    List<Integer> statusList = new ArrayList<>(capacity);
+                    List<Integer> progressList = new ArrayList<>(capacity);
 
-        int count = keys.size();
-        int[] statuses = new int[count];
-        int[] progresses = new int[count];
-        for (int i = 0; i < count; i++) {
-            statuses[i] = statusList.get(i);
-            progresses[i] = progressList.get(i);
+                    for (TerminalSession session : sessionSnapshots) {
+                        int status = getTerminalSessionStatus(session);
+                        int progress = (status == TAB_STATUS_PROCESSING) ? 45 : 0;
+                        keys.add("term_" + session.mHandle);
+                        statusList.add(status);
+                        progressList.add(progress);
+                    }
+                    for (int i = 0; i < browserKeys.size(); i++) {
+                        keys.add(browserKeys.get(i));
+                        statusList.add(browserStatuses.get(i));
+                        progressList.add(browserProgresses.get(i));
+                    }
+                    for (int i = 0; i < fileKeys.size(); i++) {
+                        keys.add(fileKeys.get(i));
+                        statusList.add(fileStatuses.get(i));
+                        progressList.add(0);
+                    }
+                    if (hasLocalhost) {
+                        keys.add("localhost");
+                        statusList.add(localhostStatus);
+                        progressList.add(0);
+                    }
+
+                    final int count = keys.size();
+                    final int[] statuses = new int[count];
+                    final int[] progresses = new int[count];
+                    for (int i = 0; i < count; i++) {
+                        statuses[i] = statusList.get(i);
+                        progresses[i] = progressList.get(i);
+                    }
+
+                    runOnUiThread(() -> {
+                        if (mChromeController != null && !mIsInvalidState && !isDestroyed() && !isFinishing()) {
+                            mChromeController.updateTabStatuses(keys, statuses, progresses);
+                        }
+                    });
+                } finally {
+                    mLastTabStatusScanMs = android.os.SystemClock.elapsedRealtime();
+                    mTabStatusScanInFlight.set(false);
+                    if (mTabStatusRescanPending && isVisible() && !mIsInvalidState && !isDestroyed() && !isFinishing()) {
+                        mTabStatusRescanPending = false;
+                        mTabStatusHandler.removeCallbacks(mTabStatusRescanRunnable);
+                        mTabStatusHandler.postDelayed(mTabStatusRescanRunnable, TAB_STATUS_THROTTLE_MS);
+                    }
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            mTabStatusScanInFlight.set(false);
         }
-        mChromeController.updateTabStatuses(keys, statuses, progresses);
     }
 
     private boolean isOverlayTabActive() {
@@ -1603,6 +1702,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         }
         if (mLocalhostTabContainer != null) {
             mLocalhostTabContainer.setVisibility(View.GONE);
+            LocalhostServersBridge.setVisible(mLocalhostTabContainer, false);
         }
     }
 
@@ -1642,6 +1742,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         mActiveBrowserTabIndex = mOpenBrowserTabs.size() - 1;
         mActiveFileTabIndex = -1;
         mIsLocalhostTabActive = false;
+        syncExtraKeysVisibility();
 
         com.termux.app.activities.DevBrowserBridge.attachTo(
             composeView,
@@ -1747,6 +1848,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         mIsLocalhostTabActive = false;
         hideAllContentContainers();
         showBrowserComposeTab(mOpenBrowserTabs.get(index));
+        syncExtraKeysVisibility();
         updateSessionTabs();
     }
 
@@ -1793,7 +1895,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         hideAllContentContainers();
         if (mLocalhostTabContainer != null) {
             mLocalhostTabContainer.setVisibility(View.VISIBLE);
+            LocalhostServersBridge.setVisible(mLocalhostTabContainer, true);
         }
+        syncExtraKeysVisibility();
         updateSessionTabs();
     }
 
@@ -1803,6 +1907,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         mLocalhostBridgeAttached = false;
         if (mLocalhostTabContainer != null) {
             mLocalhostTabContainer.setVisibility(View.GONE);
+            LocalhostServersBridge.detach(mLocalhostTabContainer);
             mLocalhostTabContainer.disposeComposition();
         }
         if (!mOpenBrowserTabs.isEmpty()) {
@@ -1829,6 +1934,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             mTerminalView.setFocusableInTouchMode(true);
             mTerminalView.requestFocus();
         }
+        syncExtraKeysVisibility();
         updateSessionTabs();
     }
 
@@ -1948,12 +2054,15 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         }
         if (mFileTabContainer != null) {
             mFileTabContainer.setVisibility(View.VISIBLE);
-            FileTab tab = mOpenFileTabs.get(index);
+            final FileTab tab = mOpenFileTabs.get(index);
             com.termux.app.activities.FileTabBridge.attachTo(
                 mFileTabContainer,
                 this,
                 tab.file,
-                () -> runOnUiThread(() -> closeFileTab(mActiveFileTabIndex)),
+                () -> runOnUiThread(() -> {
+                    int currentIdx = mOpenFileTabs.indexOf(tab);
+                    if (currentIdx >= 0) closeFileTab(currentIdx);
+                }),
                 () -> runOnUiThread(() -> {
                     tab.status = TAB_STATUS_FINISHED;
                     updateSessionTabs();
@@ -1961,6 +2070,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
                 file -> openFileTab(file)
             );
         }
+        syncExtraKeysVisibility();
         updateSessionTabs();
     }
 
@@ -2196,10 +2306,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         boolean secondScreenBusy = dual && DeckBridge.isSecondScreenBusy();
         boolean deck = dual && !DeckBridge.getUserHidden() && (secondScreenBusy || DeckBridge.showDeck(this));
         if (!deck || secondScreenBusy) DeckBridge.hideDeck();
-        setStatusLineMode(dual || BeTermuxSettings.LAYOUT_STATUS_LINE.equals(layout));
-        View statusLine = findViewById(R.id.betermux_status_line);
-        boolean statusVisible = mStatusLineMode && !deck;
-        if (statusLine != null) statusLine.setVisibility(statusVisible ? View.VISIBLE : View.GONE);
+        boolean statusMode = dual || BeTermuxSettings.LAYOUT_STATUS_LINE.equals(layout);
+        boolean statusVisible = statusMode && !deck;
+        setStatusLineMode(statusMode, statusVisible);
         // Dual screen with the deck closed: offer a button to put it back on the second screen
         if (mChromeController != null) {
             mChromeController.setVisibleModes(!mStatusLineMode, statusVisible);
@@ -2544,9 +2653,12 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     private void toggleExtraKeysFromToolbar() {
         ViewPager pager = getTerminalToolbarViewPager();
         if (pager != null) {
-            boolean show = pager.getVisibility() != View.VISIBLE;
-            pager.setVisibility(show ? View.VISIBLE : View.GONE);
+            boolean show = !BeTermuxSettings.isExtraKeysVisible(this);
             BeTermuxSettings.set(this, BeTermuxSettings.KEY_EXTRA_KEYS_VISIBLE, show);
+            if (mPreferences != null) {
+                mPreferences.setShowTerminalToolbar(show);
+            }
+            pager.setVisibility((show && !isOverlayTabActive()) ? View.VISIBLE : View.GONE);
         }
         if (mTerminalView != null && !isOverlayTabActive()) mTerminalView.requestFocus();
     }
@@ -2676,6 +2788,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
     /** Same as Rename in the session tab menu. */
     public void renameSession(TerminalSession session) {
+        if (!BeTermuxSettings.isSessionRenameEnabled(this)) return;
         if (mTermuxTerminalSessionActivityClient != null && session != null)
             mTermuxTerminalSessionActivityClient.renameSession(session);
     }
@@ -2747,17 +2860,27 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
      * at the bottom.
      */
     private void setStatusLineMode(boolean on) {
-        if (on == mStatusLineMode) return;
+        setStatusLineMode(on, on);
+    }
+
+    private void setStatusLineMode(boolean on, boolean statusVisible) {
         View header = findViewById(R.id.betermux_toolbar_container);
         View statusLine = findViewById(R.id.betermux_status_line);
-        if (header != null) header.setVisibility(on ? View.GONE : View.VISIBLE);
-        if (statusLine != null) statusLine.setVisibility(on ? View.VISIBLE : View.GONE);
+        int targetHeaderVis = on ? View.GONE : View.VISIBLE;
+        int targetStatusVis = statusVisible ? View.VISIBLE : View.GONE;
+        boolean changed = on != mStatusLineMode
+            || (header != null && header.getVisibility() != targetHeaderVis)
+            || (statusLine != null && statusLine.getVisibility() != targetStatusVis);
+        if (header != null) header.setVisibility(targetHeaderVis);
+        if (statusLine != null) statusLine.setVisibility(targetStatusVis);
         mStatusLineMode = on;
         if (mChromeController != null) {
-            mChromeController.setVisibleModes(!on, on);
+            mChromeController.setVisibleModes(!on, statusVisible);
         }
-        updateSessionTabs();
-        updateOverlayOffset();
+        if (changed) {
+            updateSessionTabs();
+            updateOverlayOffset();
+        }
     }
 
     private void confirmCloseTerminalSession(TerminalSession session) {
@@ -2882,7 +3005,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     public void notifyPipUpdate(TerminalSession session) {
         markSessionActive(session);
         DeckBridge.notifyPipUpdate(session);
-        runOnUiThread(this::refreshTabStatusDots);
+        refreshTabStatusDots();
     }
 
     public void onSTTButtonClicked() {
@@ -2910,33 +3033,45 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (corrected != null && !corrected.equals(text)) {
             mPendingCorrection = corrected;
             mPendingOriginal = text;
+            mAutoCorrectHandler.setPendingSuggestion(text, corrected);
             runOnUiThread(() -> {
                 if (mAutocorrectBar instanceof AutoCorrectComposeBar) {
                     ((AutoCorrectComposeBar) mAutocorrectBar).showSuggestion(corrected);
                 }
             });
         } else {
-            // If it's a small word or we are done typing, maybe keep it.
-            // For now, only hide if no correction found
-            if (text.length() > 3) hideAutocorrectBar();
+            hideAutocorrectBar();
         }
     }
 
     private void applyAutocorrect() {
-        if (mPendingCorrection == null || mPendingOriginal == null) return;
+        if (mPendingCorrection == null || mPendingOriginal == null || mAutoCorrectHandler == null) {
+            hideAutocorrectBar();
+            return;
+        }
+        boolean handlerValid = mAutoCorrectHandler.isPendingValid();
+        boolean clientValid = mTermuxTerminalViewClient == null || mTermuxTerminalViewClient.isPendingAutocorrectValid();
+        int deleteCount = mAutoCorrectHandler.getPendingDeleteCount();
+        if (!handlerValid || !clientValid || deleteCount <= 0) {
+            hideAutocorrectBar();
+            return;
+        }
         TerminalSession session = getCurrentSession();
         if (session != null) {
-            // Send backspaces to delete the original word and the trailing space
-            StringBuilder backspaces = new StringBuilder();
-            for (int i = 0; i < mPendingOriginal.length() + 1; i++) {
+            // Send backspaces to delete the original code points and the trailing space
+            StringBuilder backspaces = new StringBuilder(deleteCount);
+            for (int i = 0; i < deleteCount; i++) {
                 backspaces.append('\177'); // DEL character for backspace
             }
-            byte[] bsBytes = backspaces.toString().getBytes();
+            byte[] bsBytes = backspaces.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
             session.write(bsBytes, 0, bsBytes.length);
 
             // Send the corrected command
-            byte[] bytes = mPendingCorrection.getBytes();
+            byte[] bytes = mPendingCorrection.getBytes(java.nio.charset.StandardCharsets.UTF_8);
             session.write(bytes, 0, bytes.length);
+        }
+        if (mTermuxTerminalViewClient != null) {
+            mTermuxTerminalViewClient.resetInputTracking(false);
         }
         hideAutocorrectBar();
     }
@@ -2944,6 +3079,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     private void hideAutocorrectBar() {
         mPendingCorrection = null;
         mPendingOriginal = null;
+        if (mAutoCorrectHandler != null) {
+            mAutoCorrectHandler.invalidatePending();
+        }
         runOnUiThread(() -> {
             if (mAutocorrectBar instanceof AutoCorrectComposeBar) {
                 ((AutoCorrectComposeBar) mAutocorrectBar).hideSuggestion();
@@ -2953,14 +3091,21 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
     private void insertSpeechTextToTerminal(String text) {
         if (text == null || text.isEmpty()) return;
-        // Check autocorrect for known command typos
-        String corrected = mAutoCorrectHandler != null
-            ? mAutoCorrectHandler.getCommandCorrection(text) : null;
+        // Only apply single-command autocorrect when the spoken text is a single token
+        String trimmed = text.trim();
+        boolean isSingleToken = !trimmed.isEmpty()
+            && trimmed.indexOf(' ') < 0
+            && trimmed.indexOf('\t') < 0
+            && trimmed.indexOf('\n') < 0
+            && trimmed.indexOf('\r') < 0;
+        String corrected = (isSingleToken && mAutoCorrectHandler != null)
+            ? mAutoCorrectHandler.getCommandCorrection(trimmed, true)
+            : null;
         String toInsert = corrected != null ? corrected : text;
         // Write to the active terminal session
         TerminalSession session = getCurrentSession();
         if (session != null) {
-            byte[] bytes = toInsert.getBytes();
+            byte[] bytes = toInsert.getBytes(java.nio.charset.StandardCharsets.UTF_8);
             session.write(bytes, 0, bytes.length);
         }
     }

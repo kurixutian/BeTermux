@@ -429,47 +429,122 @@ public final class TermuxInstaller {
         "source ~/.zsh/plugins/zsh-autosuggestions/zsh-autosuggestions.zsh";
     private static final String SYNTAX_HL_LINE =
         "source ~/.zsh/plugins/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh";
+    private static final String ZSH_PLUGINS_MARKER_FILE = ".betermux_installed";
+    private static final String ZSH_PLUGINS_MARKER_VERSION = "v2";
+    private static final Object ZSH_INSTALL_LOCK = new Object();
+    private static final String HIGHLIGHT_STYLES_BLOCK =
+        "# Syntax highlight styles — PowerShell-inspired\n"
+        + "typeset -A ZSH_HIGHLIGHT_STYLES\n"
+        + "ZSH_HIGHLIGHT_STYLES[command]='fg=green,bold'\n"
+        + "ZSH_HIGHLIGHT_STYLES[alias]='fg=green,bold'\n"
+        + "ZSH_HIGHLIGHT_STYLES[builtin]='fg=blue,bold'\n"
+        + "ZSH_HIGHLIGHT_STYLES[function]='fg=green'\n"
+        + "ZSH_HIGHLIGHT_STYLES[precommand]='fg=cyan,bold'\n"
+        + "ZSH_HIGHLIGHT_STYLES[single-hyphen-option]='fg=cyan'\n"
+        + "ZSH_HIGHLIGHT_STYLES[double-hyphen-option]='fg=cyan'\n"
+        + "ZSH_HIGHLIGHT_STYLES[path]='fg=blue'\n"
+        + "ZSH_HIGHLIGHT_STYLES[globbing]='fg=magenta'\n"
+        + "ZSH_HIGHLIGHT_STYLES[single-quoted-argument]='fg=yellow'\n"
+        + "ZSH_HIGHLIGHT_STYLES[double-quoted-argument]='fg=yellow'\n"
+        + "ZSH_HIGHLIGHT_STYLES[assign]='fg=cyan'\n"
+        + "ZSH_HIGHLIGHT_STYLES[comment]='fg=8'\n"
+        + "ZSH_HIGHLIGHT_STYLES[unknown-token]='fg=red,bold'\n"
+        + "ZSH_HIGHLIGHT_STYLES[default]='fg=white'\n";
+
+    static boolean isZshPluginsAlreadyInstalled(File pluginsDir) {
+        File marker = new File(pluginsDir, ZSH_PLUGINS_MARKER_FILE);
+        if (!marker.isFile()) return false;
+        File autosuggest = new File(pluginsDir, "zsh-autosuggestions/zsh-autosuggestions.zsh");
+        File syntaxHl = new File(pluginsDir, "zsh-syntax-highlighting/zsh-syntax-highlighting.zsh");
+        if (!autosuggest.isFile() || !syntaxHl.isFile()) return false;
+        try {
+            String version = new String(java.nio.file.Files.readAllBytes(marker.toPath()), StandardCharsets.UTF_8).trim();
+            return ZSH_PLUGINS_MARKER_VERSION.equals(version);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    static boolean hasActiveOhMyZshReference(String content) {
+        if (content == null || content.isEmpty()) return false;
+        String[] lines = content.split("\\r?\\n");
+        for (String line : lines) {
+            String trimmed = line.trim();
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
+            if (trimmed.contains("oh-my-zsh")) return true;
+        }
+        return false;
+    }
 
     public static void installZshPlugins(Context context) {
-        File pluginsDir = new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".zsh/plugins");
-        if (!pluginsDir.exists()) pluginsDir.mkdirs();
+        synchronized (ZSH_INSTALL_LOCK) {
+            File pluginsDir = new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".zsh/plugins");
+            if (!pluginsDir.exists()) pluginsDir.mkdirs();
 
-        Logger.logInfo(LOG_TAG, "Extracting bundled zsh plugins...");
-        try (ZipInputStream zip = new ZipInputStream(context.getAssets().open("zsh-plugins.zip"))) {
-            ZipEntry entry;
-            byte[] buf = new byte[8096];
-            while ((entry = zip.getNextEntry()) != null) {
-                String name = entry.getName();
-                // Strip "zsh-plugins/" prefix → files land in ~/.zsh/plugins/
-                if (name.startsWith("zsh-plugins/")) name = name.substring("zsh-plugins/".length());
-                if (name.isEmpty()) continue;
-                File target = new File(pluginsDir, name);
-                if (entry.isDirectory()) {
-                    target.mkdirs();
-                } else {
-                    target.getParentFile().mkdirs();
-                    try (FileOutputStream fos = new FileOutputStream(target)) {
-                        int n;
-                        while ((n = zip.read(buf)) != -1) fos.write(buf, 0, n);
+            if (!isZshPluginsAlreadyInstalled(pluginsDir)) {
+                Logger.logInfo(LOG_TAG, "Extracting bundled zsh plugins...");
+                boolean extractedOk = false;
+                try (ZipInputStream zip = new ZipInputStream(context.getAssets().open("zsh-plugins.zip"))) {
+                    String canonicalPluginsDir = pluginsDir.getCanonicalPath();
+                    String canonicalRoot = canonicalPluginsDir + File.separator;
+                    ZipEntry entry;
+                    byte[] buf = new byte[8096];
+                    while ((entry = zip.getNextEntry()) != null) {
+                        String rawName = entry.getName();
+                        if (rawName == null || rawName.indexOf('\0') >= 0) {
+                            Logger.logError(LOG_TAG, "Skipping invalid zip entry name");
+                            continue;
+                        }
+                        String name = rawName;
+                        // Strip "zsh-plugins/" prefix → files land in ~/.zsh/plugins/
+                        if (name.startsWith("zsh-plugins/")) name = name.substring("zsh-plugins/".length());
+                        if (name.isEmpty()) continue;
+                        File target = new File(pluginsDir, name);
+                        String canonicalTarget = target.getCanonicalPath();
+                        if (!canonicalTarget.equals(canonicalPluginsDir) && !canonicalTarget.startsWith(canonicalRoot)) {
+                            Logger.logError(LOG_TAG, "Skipping unsafe zip entry: " + rawName);
+                            continue;
+                        }
+                        if (entry.isDirectory()) {
+                            target.mkdirs();
+                        } else {
+                            File parent = target.getParentFile();
+                            if (parent != null && !parent.exists()) parent.mkdirs();
+                            try (FileOutputStream fos = new FileOutputStream(target)) {
+                                int n;
+                                while ((n = zip.read(buf)) != -1) fos.write(buf, 0, n);
+                            }
+                        }
+                    }
+                    extractedOk = true;
+                    Logger.logInfo(LOG_TAG, "Zsh plugins extracted successfully.");
+                } catch (Exception e) {
+                    Logger.logError(LOG_TAG, "Failed to extract zsh plugins: " + e.getMessage());
+                }
+
+                if (extractedOk) {
+                    try {
+                        java.nio.file.Files.write(
+                            new File(pluginsDir, ZSH_PLUGINS_MARKER_FILE).toPath(),
+                            ZSH_PLUGINS_MARKER_VERSION.getBytes(StandardCharsets.UTF_8));
+                    } catch (Exception e) {
+                        Logger.logError(LOG_TAG, "Failed to write zsh plugin marker: " + e.getMessage());
                     }
                 }
             }
-            Logger.logInfo(LOG_TAG, "Zsh plugins extracted successfully.");
-        } catch (Exception e) {
-            Logger.logError(LOG_TAG, "Failed to extract zsh plugins: " + e.getMessage());
-        }
 
-        ensureZshrcAndShell(context);
+            ensureZshrcAndShell(context);
+        }
     }
 
     private static void ensureZshrcAndShell(Context context) {
         File zshrc = new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".zshrc");
 
         if (zshrc.exists()) {
-            // If .zshrc still references OMZ, back it up and regenerate cleanly.
+            // Only migrate if an active (non-comment) line references OMZ.
             try {
                 String existing = new String(java.nio.file.Files.readAllBytes(zshrc.toPath()), StandardCharsets.UTF_8);
-                if (existing.contains("oh-my-zsh")) {
+                if (hasActiveOhMyZshReference(existing)) {
                     java.nio.file.Files.copy(zshrc.toPath(),
                         new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".zshrc.omz.bak").toPath(),
                         java.nio.file.StandardCopyOption.REPLACE_EXISTING);
@@ -502,23 +577,7 @@ public final class TermuxInstaller {
         if (BeTermuxSettings.isZshPluginsEnabled(context)) {
             sb.append(AUTOSUGGESTIONS_LINE).append("\n");
             // PowerShell-inspired syntax highlight styles (must be set before sourcing the plugin)
-            sb.append("# Syntax highlight styles — PowerShell-inspired\n");
-            sb.append("typeset -A ZSH_HIGHLIGHT_STYLES\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[command]='fg=green,bold'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[alias]='fg=green,bold'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[builtin]='fg=blue,bold'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[function]='fg=green'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[precommand]='fg=cyan,bold'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[single-hyphen-option]='fg=cyan'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[double-hyphen-option]='fg=cyan'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[path]='fg=blue'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[globbing]='fg=magenta'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[single-quoted-argument]='fg=yellow'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[double-quoted-argument]='fg=yellow'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[assign]='fg=cyan'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[comment]='fg=8'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[unknown-token]='fg=red,bold'\n");
-            sb.append("ZSH_HIGHLIGHT_STYLES[default]='fg=white'\n");
+            sb.append(HIGHLIGHT_STYLES_BLOCK);
             sb.append("# zsh-syntax-highlighting must be sourced last\n")
               .append(SYNTAX_HL_LINE).append("\n");
         }
@@ -543,8 +602,14 @@ public final class TermuxInstaller {
         try {
             String content = new String(java.nio.file.Files.readAllBytes(zshrc.toPath()), StandardCharsets.UTF_8);
             content = content.replace(line + "\n", "").replace(line, "").stripTrailing();
-            if (enable) content = content + "\n" + line + "\n";
-            else        content = content + "\n";
+            if (enable) {
+                if (SYNTAX_HL_LINE.equals(line) && !content.contains("ZSH_HIGHLIGHT_STYLES")) {
+                    content = content + "\n" + HIGHLIGHT_STYLES_BLOCK.stripTrailing();
+                }
+                content = content + "\n" + line + "\n";
+            } else {
+                content = content + "\n";
+            }
             java.nio.file.Files.write(zshrc.toPath(), content.getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
             Logger.logError(LOG_TAG, "Failed to update .zshrc: " + e.getMessage());
