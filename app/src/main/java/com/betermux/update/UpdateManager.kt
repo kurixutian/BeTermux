@@ -5,22 +5,34 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.termux.BuildConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * In-app updater. Ported from Bannerlator's UpdateManager (same author), simplified for BeTermux:
@@ -50,6 +62,17 @@ object UpdateManager {
     private const val CACHE_PRE_NAME = "betermux_update_latest_pre.json"
     private const val FILE_PROVIDER_SUFFIX = ".updates"
     private const val DOWNLOAD_DIR = "updates"
+    internal const val DEFAULT_APK_NAME = "BeTermux-update.apk"
+    internal const val MAX_JSON_BYTES = 2L * 1024 * 1024      // 2 MB
+    internal const val MAX_APK_BYTES = 250L * 1024 * 1024     // 250 MB
+    private val UNSAFE_FILE_NAME_CHARS = Regex("""[^A-Za-z0-9._+-]""")
+
+    internal data class ReleaseAsset(
+        val name: String,
+        val downloadUrl: String?,
+        val size: Long,
+        val digest: String,
+    )
 
     data class Highlight(val title: String, val text: String)
 
@@ -67,6 +90,8 @@ object UpdateManager {
         val pageUrl: String,
         /** Newer than the installed build (computed when parsed, honours the test switch). */
         val isNewer: Boolean,
+        /** True when upstream supplied a `sha256:` digest that was malformed (fails closed). */
+        val hasMalformedDigest: Boolean = false,
     )
 
     sealed class DownloadState {
@@ -77,13 +102,19 @@ object UpdateManager {
     }
 
     private val _download = MutableStateFlow<DownloadState>(DownloadState.Idle)
-    val download: StateFlow<DownloadState> get() = _download
-    private val interrupt = AtomicBoolean()
+    val download: StateFlow<DownloadState> get() = _download.asStateFlow()
+
+    private val _lastCheckError = MutableStateFlow<String?>(null)
+    val lastCheckError: StateFlow<String?> get() = _lastCheckError.asStateFlow()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val interrupt = AtomicBoolean(false)
+    private val busy = AtomicBoolean(false)
+    private val activeRunId = AtomicLong(0L)
+    @Volatile private var downloadJob: Job? = null
 
     /** The pill was dismissed; stays quiet until the process restarts. */
     @JvmStatic var dismissedThisSession = false
-
-    private val main = Handler(Looper.getMainLooper())
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -117,13 +148,21 @@ object UpdateManager {
      */
     fun check(ctx: Context, force: Boolean = false, onResult: (UpdateInfo?) -> Unit) {
         val app = ctx.applicationContext
-        Thread {
+        scope.launch {
             val pre = isIncludePrereleases(app)
             var result: UpdateInfo? = null
+            var errorMessage: String? = null
             val age = System.currentTimeMillis() - lastCheck(app)
             if (!force && age in 0 until CHECK_COOLDOWN_MS) result = loadCached(app, pre)
             if (result == null) {
-                val body = if (pre) httpGet(API_LIST)?.let { pickNewest(it) } else httpGet(API_LATEST)
+                val httpResult = httpGet(if (pre) API_LIST else API_LATEST)
+                val body = when (httpResult) {
+                    is HttpResult.Ok -> if (pre) pickNewest(httpResult.body) else httpResult.body
+                    is HttpResult.Error -> {
+                        errorMessage = httpResult.message
+                        null
+                    }
+                }
                 val info = body?.let { parseRelease(app, it) }
                 if (body != null && info != null) {
                     cache(app, body, pre)
@@ -133,28 +172,119 @@ object UpdateManager {
                     result = loadCached(app, pre)
                 }
             }
+            _lastCheckError.value = errorMessage
             Log.i(TAG, "check (force=$force, pre=$pre): " +
-                (result?.let { "latest ${it.tag}, newer=${it.isNewer}, apk=${it.apkName}" } ?: "no answer"))
-            val r = result
-            main.post { onResult(r) }
-        }.start()
+                (result?.let { "latest ${it.tag}, newer=${it.isNewer}, apk=${it.apkName}" }
+                    ?: "no answer${errorMessage?.let { " ($it)" }.orEmpty()}"))
+            withContext(Dispatchers.Main) { onResult(result) }
+        }
     }
 
-    private fun httpGet(url: String): String? = try {
+    private sealed class HttpResult {
+        data class Ok(val body: String) : HttpResult()
+        data class Error(val statusCode: Int?, val message: String) : HttpResult()
+    }
+
+    private fun httpGet(url: String): HttpResult = try {
         val c = URL(url).openConnection() as HttpURLConnection
         try {
             c.connectTimeout = 15000
             c.readTimeout = 20000
             c.setRequestProperty("Accept", "application/vnd.github+json")
             c.setRequestProperty("User-Agent", "BeTermux/${BuildConfig.VERSION_NAME}")
-            if (c.responseCode == 200) c.inputStream.bufferedReader().use { it.readText() }
-            else { Log.w(TAG, "GET $url -> HTTP ${c.responseCode}"); null }
+            val code = c.responseCode
+            when (code) {
+                200 -> {
+                    val contentLength = c.getHeaderField("Content-Length")?.toLongOrNull()
+                    if (contentLength != null && contentLength > MAX_JSON_BYTES) {
+                        Log.w(TAG, "GET $url exceeded JSON cap: $contentLength bytes")
+                        HttpResult.Error(code, "Release metadata exceeded the size limit.")
+                    } else {
+                        val text = c.inputStream.use { readBoundedText(it, MAX_JSON_BYTES) }
+                        if (text == null) {
+                            Log.w(TAG, "GET $url stream exceeded JSON cap ($MAX_JSON_BYTES bytes)")
+                            HttpResult.Error(code, "Release metadata exceeded the size limit.")
+                        } else {
+                            HttpResult.Ok(text)
+                        }
+                    }
+                }
+                403 -> {
+                    val msg = formatRateLimitMessage(
+                        remaining = c.getHeaderField("X-RateLimit-Remaining"),
+                        resetEpochSec = c.getHeaderField("X-RateLimit-Reset")?.toLongOrNull(),
+                        nowEpochSec = System.currentTimeMillis() / 1000L,
+                    )
+                    Log.w(TAG, "GET $url -> HTTP 403: $msg")
+                    HttpResult.Error(code, msg)
+                }
+                else -> {
+                    Log.w(TAG, "GET $url -> HTTP $code")
+                    HttpResult.Error(code, "GitHub answered HTTP $code.")
+                }
+            }
         } finally {
             c.disconnect()
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         Log.w(TAG, "GET $url failed: $e")
-        null
+        HttpResult.Error(null, "Couldn't reach GitHub. Check the connection and try again.")
+    }
+
+    internal fun formatRateLimitMessage(
+        remaining: String?,
+        resetEpochSec: Long?,
+        nowEpochSec: Long,
+    ): String {
+        val isRateLimited = remaining == "0" || resetEpochSec != null
+        if (!isRateLimited) return "GitHub refused the request (HTTP 403)."
+        if (resetEpochSec != null && resetEpochSec > nowEpochSec) {
+            val waitMinutes = ((resetEpochSec - nowEpochSec) + 59L) / 60L
+            return "GitHub API rate limit reached. Try again in about $waitMinutes min."
+        }
+        return "GitHub API rate limit reached. Please try again later."
+    }
+
+    internal fun readBoundedText(input: InputStream, maxBytes: Long = MAX_JSON_BYTES): String? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return out.toString(Charsets.UTF_8.name())
+    }
+
+    internal fun sanitizeApkFileName(rawName: String?): String {
+        val stripped = rawName
+            ?.replace('\u0000', '_')
+            ?.substringAfterLast('/')
+            ?.substringAfterLast('\\')
+            ?.trim()
+            .orEmpty()
+        if (stripped.isEmpty() || stripped == "." || stripped == ".." || stripped.contains("..")) {
+            return DEFAULT_APK_NAME
+        }
+        val safe = stripped.replace(UNSAFE_FILE_NAME_CHARS, "_").trim('.', ' ')
+        return when {
+            safe.isEmpty() -> DEFAULT_APK_NAME
+            !safe.endsWith(".apk", ignoreCase = true) -> "$safe.apk"
+            else -> safe
+        }
+    }
+
+    internal fun parseSha256Digest(rawDigest: String?): String? {
+        if (rawDigest.isNullOrBlank()) return null
+        val trimmed = rawDigest.trim()
+        if (!trimmed.startsWith("sha256:", ignoreCase = true)) return null
+        val hex = trimmed.substring(7).lowercase(Locale.ROOT)
+        return hex.takeIf { it.length == 64 && it.all { ch -> ch in '0'..'9' || ch in 'a'..'f' } }
     }
 
     /** Newest published, non-draft release from the list (by publish date, not by tag). */
@@ -171,35 +301,83 @@ object UpdateManager {
         null
     }
 
-    /** Release asset name for this build: package variant (or demo) + the device's preferred ABI. */
-    private fun pickAsset(assets: JSONArray?): JSONObject? {
-        if (assets == null) return null
+    /**
+     * Picks the best APK asset for [supportedAbis], preferring an exact ABI match (in priority
+     * order) over a universal APK. Returns null if no compatible APK is present rather than
+     * blindly falling back to an incompatible ABI APK.
+     */
+    internal fun pickAssetForAbis(
+        assets: List<ReleaseAsset>,
+        supportedAbis: List<String>,
+        packageVariant: String = BuildConfig.TERMUX_PACKAGE_VARIANT,
+    ): ReleaseAsset? {
+        val apkAssets = assets.filter { it.name.endsWith(".apk", ignoreCase = true) }
+        if (apkAssets.isEmpty()) return null
+
         val prefixes = listOf(
             "BeTermux-v",
             "BeTermux-",
-            "termux-app_${BuildConfig.TERMUX_PACKAGE_VARIANT}-debug_",
-            "termux-app_${BuildConfig.TERMUX_PACKAGE_VARIANT}-release_"
+            "termux-app_${packageVariant}-debug_",
+            "termux-app_${packageVariant}-release_",
         )
-        val wanted = mutableListOf<String>()
-        for (prefix in prefixes) {
-            wanted.addAll(Build.SUPPORTED_ABIS.map { "$prefix$it.apk" })
-            wanted.add("${prefix}universal.apk")
-            wanted.add("${prefix}upgrade_universal.apk")
-            wanted.add("${prefix}release_universal.apk")
+
+        // 1. Prefer exact ABI match in device ABI priority order.
+        for (rawAbi in supportedAbis) {
+            val abi = rawAbi.trim()
+            if (abi.isEmpty()) continue
+            for (prefix in prefixes) {
+                val exact = "$prefix$abi.apk"
+                apkAssets.firstOrNull { it.name == exact }?.let { return it }
+            }
+            apkAssets.firstOrNull { asset ->
+                val isOtherVariantTermux = asset.name.startsWith("termux-app_") &&
+                    !asset.name.startsWith("termux-app_${packageVariant}-")
+                !isOtherVariantTermux && (
+                    asset.name.endsWith("_$abi.apk", ignoreCase = true) ||
+                        asset.name.endsWith("-$abi.apk", ignoreCase = true)
+                    )
+            }?.let { return it }
         }
-        for (name in wanted) {
-            for (i in 0 until assets.length()) {
-                val a = assets.optJSONObject(i) ?: continue
-                if (a.optString("name") == name) return a
+
+        // 2. Fall back to universal APK only.
+        for (prefix in prefixes) {
+            for (suffix in listOf("universal.apk", "upgrade_universal.apk", "release_universal.apk")) {
+                val exact = "$prefix$suffix"
+                apkAssets.firstOrNull { it.name == exact }?.let { return it }
             }
         }
-        // Fallback: match any .apk asset in the release if specific naming patterns differ
+        apkAssets.firstOrNull { asset ->
+            val isOtherVariantTermux = asset.name.startsWith("termux-app_") &&
+                !asset.name.startsWith("termux-app_${packageVariant}-")
+            !isOtherVariantTermux && (
+                asset.name.endsWith("_universal.apk", ignoreCase = true) ||
+                    asset.name.endsWith("-universal.apk", ignoreCase = true) ||
+                    asset.name.equals("universal.apk", ignoreCase = true)
+                )
+        }?.let { return it }
+
+        // 3. No compatible ABI or universal APK found.
+        return null
+    }
+
+    /** Release asset name for this build: package variant (or demo) + the device's preferred ABI. */
+    private fun pickAsset(assets: JSONArray?): ReleaseAsset? {
+        if (assets == null) return null
+        val list = ArrayList<ReleaseAsset>(assets.length())
         for (i in 0 until assets.length()) {
             val a = assets.optJSONObject(i) ?: continue
             val name = a.optString("name", "")
-            if (name.endsWith(".apk", ignoreCase = true)) return a
+            if (name.isBlank()) continue
+            list.add(
+                ReleaseAsset(
+                    name = name,
+                    downloadUrl = a.optString("browser_download_url").takeIf { it.isNotBlank() },
+                    size = a.optLong("size", -1L),
+                    digest = a.optString("digest", ""),
+                )
+            )
         }
-        return null
+        return pickAssetForAbis(list, Build.SUPPORTED_ABIS.toList(), BuildConfig.TERMUX_PACKAGE_VARIANT)
     }
 
     private fun parseRelease(ctx: Context, body: String): UpdateInfo? = try {
@@ -208,20 +386,23 @@ object UpdateManager {
         val version = Version.clean(tag)
         val notes = o.optString("body", "")
         val asset = pickAsset(o.optJSONArray("assets"))
-        val digest = asset?.optString("digest", "") ?: ""
+        val rawDigest = asset?.digest?.trim().orEmpty()
+        val parsedSha = parseSha256Digest(rawDigest)
+        val malformed = rawDigest.startsWith("sha256:", ignoreCase = true) && parsedSha == null
         UpdateInfo(
             versionName = version,
             tag = tag,
             notes = plainNotes(notes),
             highlights = highlights(notes),
-            apkName = asset?.optString("name"),
-            apkUrl = asset?.optString("browser_download_url")?.takeIf { it.isNotBlank() },
-            apkSize = asset?.optLong("size", -1L) ?: -1L,
-            apkSha256 = digest.removePrefix("sha256:").lowercase().takeIf { it.length == 64 },
+            apkName = asset?.name,
+            apkUrl = asset?.downloadUrl,
+            apkSize = asset?.size ?: -1L,
+            apkSha256 = parsedSha,
             publishedAt = o.optString("published_at", "").take(10),
             prerelease = o.optBoolean("prerelease"),
             pageUrl = o.optString("html_url", RELEASES_PAGE),
             isNewer = Version.compare(version, installedVersionForCompare(ctx)) > 0,
+            hasMalformedDigest = malformed,
         )
     } catch (e: Exception) {
         Log.w(TAG, "release parse failed: $e")
@@ -254,7 +435,11 @@ object UpdateManager {
 
     private fun loadCached(ctx: Context, pre: Boolean): UpdateInfo? = try {
         val f = cacheFile(ctx, pre)
-        if (f.isFile) parseRelease(ctx, f.readText()) else null
+        if (f.isFile && f.length() <= MAX_JSON_BYTES) {
+            f.inputStream().use { readBoundedText(it, MAX_JSON_BYTES) }?.let { parseRelease(ctx, it) }
+        } else {
+            null
+        }
     } catch (_: Exception) {
         null
     }
@@ -274,6 +459,10 @@ object UpdateManager {
 
     fun cancelDownload() {
         interrupt.set(true)
+        activeRunId.incrementAndGet()
+        downloadJob?.cancel()
+        downloadJob = null
+        busy.set(false)
         _download.value = DownloadState.Idle
     }
 
@@ -281,7 +470,14 @@ object UpdateManager {
         _download.value = DownloadState.Idle
     }
 
-    private fun isBusy() = _download.value is DownloadState.Downloading
+    /** Clears [DownloadState.Installing] when the host resumes after user cancelled or exited installer. */
+    fun onHostResume() {
+        if (_download.value is DownloadState.Installing) {
+            _download.value = DownloadState.Idle
+        }
+    }
+
+    internal fun isBusy(): Boolean = busy.get()
 
     /**
      * Downloads the matching APK (progress on [download]), checks its size and sha256, then opens
@@ -295,40 +491,120 @@ object UpdateManager {
             openReleasePage(activity, info.pageUrl)
             return
         }
+        if (info.hasMalformedDigest) {
+            _download.value = DownloadState.Failed(info, "The release provided an invalid SHA-256 checksum; refusing to install.")
+            return
+        }
         if (!canInstallPackages(activity)) {
             Toast.makeText(activity, "Allow BeTermux to install apps, then tap Update again", Toast.LENGTH_LONG).show()
             requestInstallPermission(activity)
             return
         }
-        if (isBusy()) return
+        if (!busy.compareAndSet(false, true)) return
+
+        val app = activity.applicationContext
+        val activityRef = WeakReference(activity)
+        val runId = activeRunId.incrementAndGet()
         interrupt.set(false)
-        val dir = File(activity.cacheDir, DOWNLOAD_DIR).apply { mkdirs() }
-        dir.listFiles()?.forEach { runCatching { it.delete() } }
-        val apk = File(dir, info.apkName ?: "BeTermux-update.apk")
         _download.value = DownloadState.Downloading(info, 0L, info.apkSize, 0L)
-        Thread {
-            val error = fetch(info, url, apk)
-            main.post {
-                when {
-                    interrupt.get() -> { apk.delete(); _download.value = DownloadState.Idle }
-                    error == null -> { _download.value = DownloadState.Installing(info); install(activity, apk) }
-                    else -> { apk.delete(); _download.value = DownloadState.Failed(info, error) }
+
+        downloadJob = scope.launch {
+            var partFile: File? = null
+            try {
+                val dir = File(app.cacheDir, DOWNLOAD_DIR).apply { mkdirs() }
+                val canonicalDir = dir.canonicalFile
+                dir.listFiles()?.forEach { runCatching { it.delete() } }
+
+                val safeName = sanitizeApkFileName(info.apkName)
+                val finalApk = File(canonicalDir, safeName).canonicalFile
+                if (!finalApk.path.startsWith(canonicalDir.path + File.separator)) {
+                    Log.w(TAG, "Refusing unsafe APK destination: ${finalApk.path}")
+                    if (activeRunId.get() == runId) {
+                        _download.value = DownloadState.Failed(info, "Invalid update file name.")
+                    }
+                    return@launch
+                }
+                val tempApk = File(canonicalDir, "$safeName.$runId.part").canonicalFile
+                if (!tempApk.path.startsWith(canonicalDir.path + File.separator)) {
+                    if (activeRunId.get() == runId) {
+                        _download.value = DownloadState.Failed(info, "Invalid update file name.")
+                    }
+                    return@launch
+                }
+                partFile = tempApk
+
+                val error = fetch(info, url, tempApk) { interrupt.get() || !isActive || activeRunId.get() != runId }
+                if (interrupt.get() || !isActive || activeRunId.get() != runId) {
+                    runCatching { tempApk.delete() }
+                    if (activeRunId.get() == runId) _download.value = DownloadState.Idle
+                    return@launch
+                }
+
+                if (error != null) {
+                    runCatching { tempApk.delete() }
+                    _download.value = DownloadState.Failed(info, error)
+                    return@launch
+                }
+
+                if (finalApk.exists()) runCatching { finalApk.delete() }
+                if (!tempApk.renameTo(finalApk)) {
+                    runCatching { tempApk.delete() }
+                    _download.value = DownloadState.Failed(info, "Could not finalize the downloaded update file.")
+                    return@launch
+                }
+                partFile = null
+
+                withContext(Dispatchers.Main) {
+                    if (activeRunId.get() != runId) return@withContext
+                    val host = activityRef.get()
+                    if (host == null || host.isFinishing || host.isDestroyed) {
+                        _download.value = DownloadState.Idle
+                        return@withContext
+                    }
+                    _download.value = DownloadState.Installing(info)
+                    install(host, finalApk)
+                }
+            } catch (_: CancellationException) {
+                partFile?.let { runCatching { it.delete() } }
+                if (activeRunId.get() == runId) _download.value = DownloadState.Idle
+            } finally {
+                if (activeRunId.get() == runId) {
+                    busy.set(false)
+                    downloadJob = null
                 }
             }
-        }.start()
+        }
     }
 
     /** Returns null on success, else a short reason for the failed card. */
-    private fun fetch(info: UpdateInfo, url: String, dest: File): String? {
+    private fun fetch(info: UpdateInfo, url: String, dest: File, isCancelled: () -> Boolean): String? {
+        if (info.hasMalformedDigest) {
+            return "The release provided an invalid SHA-256 checksum; refusing to install."
+        }
+        if (info.apkSize > MAX_APK_BYTES) {
+            return "The update APK exceeds the ${MAX_APK_BYTES / (1024 * 1024)} MB safety limit."
+        }
         try {
             val c = URL(url).openConnection() as HttpURLConnection
             try {
                 c.connectTimeout = 15000
                 c.readTimeout = 30000
                 c.setRequestProperty("User-Agent", "BeTermux/${BuildConfig.VERSION_NAME}")
-                if (c.responseCode != 200) return "The server answered HTTP ${c.responseCode}."
+                val code = c.responseCode
+                if (code == 403) {
+                    return formatRateLimitMessage(
+                        remaining = c.getHeaderField("X-RateLimit-Remaining"),
+                        resetEpochSec = c.getHeaderField("X-RateLimit-Reset")?.toLongOrNull(),
+                        nowEpochSec = System.currentTimeMillis() / 1000L,
+                    )
+                }
+                if (code != 200) return "The server answered HTTP $code."
                 // getContentLengthLong() is API 24+; minSdk is 21
-                val total = c.getHeaderField("Content-Length")?.toLongOrNull()?.takeIf { it > 0 } ?: info.apkSize
+                val contentLength = c.getHeaderField("Content-Length")?.toLongOrNull()?.takeIf { it > 0 }
+                if (contentLength != null && contentLength > MAX_APK_BYTES) {
+                    return "The update APK exceeds the ${MAX_APK_BYTES / (1024 * 1024)} MB safety limit."
+                }
+                val total = contentLength ?: info.apkSize
                 val digest = MessageDigest.getInstance("SHA-256")
                 var bytes = 0L
                 var lastAt = System.currentTimeMillis()
@@ -338,35 +614,47 @@ object UpdateManager {
                     dest.outputStream().use { out ->
                         val buf = ByteArray(64 * 1024)
                         while (true) {
-                            if (interrupt.get()) return "Cancelled."
+                            if (isCancelled()) return "Cancelled."
                             val n = input.read(buf)
                             if (n < 0) break
+                            bytes += n
+                            if (bytes > MAX_APK_BYTES) {
+                                return "The update APK exceeds the ${MAX_APK_BYTES / (1024 * 1024)} MB safety limit."
+                            }
                             out.write(buf, 0, n)
                             digest.update(buf, 0, n)
-                            bytes += n
                             val now = System.currentTimeMillis()
                             if (now - lastAt >= 500) {
                                 val inst = (bytes - lastBytes) * 1000 / (now - lastAt)
                                 rate = if (rate == 0L) inst else (rate * 3 + inst) / 4
                                 lastAt = now
                                 lastBytes = bytes
-                                if (_download.value is DownloadState.Downloading)
+                                if (_download.value is DownloadState.Downloading && !isCancelled()) {
                                     _download.value = DownloadState.Downloading(info, bytes, total, rate)
+                                }
                             }
                         }
                     }
                 }
-                if (info.apkSize > 0 && bytes != info.apkSize) return "The download was incomplete ($bytes of ${info.apkSize} bytes)."
-                val sha = digest.digest().joinToString("") { "%02x".format(it) }
-                if (info.apkSha256 != null && sha != info.apkSha256) {
-                    Log.w(TAG, "sha256 $sha, release says ${info.apkSha256}")
-                    return "The downloaded file did not match the release checksum."
+                if (info.apkSize > 0 && bytes != info.apkSize) {
+                    return "The download was incomplete ($bytes of ${info.apkSize} bytes)."
                 }
-                Log.i(TAG, "downloaded ${info.apkName} ($bytes bytes, sha256 $sha)")
+                val sha = digest.digest().joinToString("") { "%02x".format(it) }
+                if (info.apkSha256 != null) {
+                    if (!sha.equals(info.apkSha256, ignoreCase = true)) {
+                        Log.w(TAG, "sha256 mismatch: got $sha, release says ${info.apkSha256}")
+                        return "The downloaded file did not match the release checksum."
+                    }
+                    Log.i(TAG, "downloaded ${info.apkName} ($bytes bytes, sha256 verified: $sha)")
+                } else {
+                    Log.w(TAG, "downloaded ${info.apkName} ($bytes bytes) WITHOUT release checksum (local sha256 $sha)")
+                }
                 return null
             } finally {
                 c.disconnect()
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "download failed: $e")
             return "The download did not finish. Check the connection and try again."

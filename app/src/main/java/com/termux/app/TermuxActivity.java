@@ -142,6 +142,9 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     /** Path to cd into once a terminal session is available (set from a cold-start CD_TO_PATH intent). */
     @Nullable
     private String mPendingCdPath;
+    /** Directory in which to open a new terminal session once the service connects (NEW_SESSION_DIR intent). */
+    @Nullable
+    private String mPendingNewSessionDir;
 
     /**
      *  The {@link TerminalViewClient} interface implementation to allow for communication between
@@ -565,6 +568,15 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
     private void handleFileIntent(Intent intent) {
         if (intent == null) return;
+        String newSessionDir = intent.getStringExtra("NEW_SESSION_DIR");
+        if (newSessionDir != null && !newSessionDir.isEmpty()) {
+            if (mTermuxService != null) {
+                openNewTerminalSessionInDir(newSessionDir);
+            } else {
+                mPendingNewSessionDir = newSessionDir;
+            }
+            return;
+        }
         String cdPath = intent.getStringExtra("CD_TO_PATH");
         String filePath = intent.getStringExtra("OPEN_FILE_PATH");
         String initialCmd = intent.getStringExtra("INITIAL_COMMAND");
@@ -660,6 +672,11 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         if (mTermuxTerminalViewClient != null)
             mTermuxTerminalViewClient.onResume();
 
+        if (mPendingNewSessionDir != null) {
+            String dir = mPendingNewSessionDir;
+            mPendingNewSessionDir = null;
+            openNewTerminalSessionInDir(dir);
+        }
         if (mPendingCdPath != null) {
             cdCurrentSessionTo(mPendingCdPath);
             mPendingCdPath = null;
@@ -1954,6 +1971,27 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     }
 
     /** Types a cd command into the active terminal session (used by file manager long-press actions). */
+    /** Open a new terminal session whose working directory is {@code dirPath}. */
+    public void openNewTerminalSessionInDir(@NonNull String dirPath) {
+        TermuxService service = getTermuxService();
+        if (service == null) {
+            mPendingNewSessionDir = dirPath;
+            return;
+        }
+        if (service.getTermuxSessionsSize() >= TermuxTerminalSessionActivityClient.MAX_SESSIONS) {
+            showToast("Maximum terminal sessions reached", false);
+            return;
+        }
+        File dir = new File(dirPath);
+        String resolvedDir = dir.isDirectory() ? dir.getAbsolutePath() : TermuxConstants.TERMUX_HOME_DIR_PATH;
+        TermuxSession created = service.createTermuxSession(null, null, null, resolvedDir, false, null);
+        if (created != null && created.getTerminalSession() != null) {
+            TerminalSession session = created.getTerminalSession();
+            com.betermux.workspace.WorkspaceManager.associateSession(session.mHandle);
+            switchToTerminalTab(session);
+        }
+    }
+
     public void cdCurrentSessionTo(String path) {
         TerminalSession session = getCurrentSession();
         if (session == null && mTermuxTerminalSessionActivityClient != null) {

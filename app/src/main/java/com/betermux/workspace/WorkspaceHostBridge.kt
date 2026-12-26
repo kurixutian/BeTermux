@@ -158,13 +158,41 @@ class WorkspaceHostBridge(
                         activity.createAndSwitchWorkspace(name, rootPath)
                     },
                     onToggleSleepWorkspace = { workspaceId ->
-                        activity.toggleWorkspaceSleep(workspaceId)
+                        val sleepState = WorkspaceManager.getSleepState(workspaceId)
+                        when {
+                            !activity.isWorkspaceHibernationControllerReady() -> {
+                                Toast.makeText(
+                                    activity,
+                                    "Workspace hibernation is disabled",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            sleepState == WorkspaceSleepState.SUSPENDING ||
+                                sleepState == WorkspaceSleepState.RESUMING -> {
+                                val actionLabel = if (sleepState == WorkspaceSleepState.SUSPENDING) {
+                                    "suspending"
+                                } else {
+                                    "waking"
+                                }
+                                Toast.makeText(
+                                    activity,
+                                    "Workspace is already $actionLabel…",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            else -> {
+                                activity.toggleWorkspaceSleep(workspaceId)
+                            }
+                        }
                     },
                     onKillWorkspaceSessions = { workspaceId ->
                         activity.killWorkspaceSessions(workspaceId)
                     },
                     onRemoveWorkspace = { workspaceId, terminateSessions ->
                         activity.removeWorkspaceFromUi(workspaceId, terminateSessions)
+                    },
+                    onRenameWorkspace = { workspaceId, newName ->
+                        WorkspaceManager.renameWorkspace(workspaceId, newName)
                     },
                     onSetWorkspaceProgress = { workspaceId, progress ->
                         WorkspaceManager.setWorkspaceProgress(workspaceId, progress)
@@ -183,7 +211,7 @@ class WorkspaceHostBridge(
                         onDismiss = { closeRightDrawer() }
                     ) {
                         RightFileDrawer(
-                            workspaceName = activeWs?.name ?: "Default",
+                            workspaceName = activeWs?.name ?: DEFAULT_WORKSPACE_NAME,
                             rootPath = activeRoot,
                             onClose = { closeRightDrawer() },
                             onOpenFile = { file ->
@@ -206,6 +234,16 @@ class WorkspaceHostBridge(
                                     }
                                 } else {
                                     activity.cdCurrentSessionTo(dirPath)
+                                }
+                            },
+                            onOpenNewTerminalHere = { dirPath ->
+                                closeRightDrawer()
+                                if (activeWs != null) {
+                                    activity.requestWorkspaceWakeIfNeeded(activeWs.id) {
+                                        activity.openNewTerminalSessionInDir(dirPath)
+                                    }
+                                } else {
+                                    activity.openNewTerminalSessionInDir(dirPath)
                                 }
                             },
                             onOpenFullFileManager = {

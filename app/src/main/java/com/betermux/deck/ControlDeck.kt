@@ -3,6 +3,7 @@
 package com.betermux.deck
 
 import android.app.Presentation
+import android.content.Intent
 import android.os.Bundle
 import android.view.Display
 import android.view.WindowManager
@@ -69,11 +70,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.betermux.compose.BeTermuxComposeTheme
-import com.betermux.theme.CuratedThemes
 import com.betermux.theme.LocalWarpPalette
 import com.betermux.theme.warpSurface
 import com.termux.R
 import com.termux.app.TermuxActivity
+import com.termux.app.activities.DevBrowserActivity
+import com.termux.app.activities.FileManagerActivity
 import com.termux.app.terminal.MiniTerminalPipView
 import com.termux.shared.termux.extrakeys.ExtraKeysView
 import com.termux.terminal.TerminalSession
@@ -108,10 +110,6 @@ class ControlDeckPresentation(private val owner: TermuxActivity, display: Displa
     }
 }
 
-private val DeckBg = CuratedThemes.WarmDark.background
-private val TileBg = CuratedThemes.WarmDark.surface
-private val TileBorder = CuratedThemes.WarmDark.borderStrong
-
 // One grid for the whole deck: session tiles, the new-session tile and command buttons all take
 // one column, with the same gap everywhere, so they line up with each other.
 private const val GRID_COLS = 4
@@ -124,6 +122,7 @@ private val ScrollPadWidth = 104.dp
 
 @Composable
 private fun DeckScreen() {
+    val palette = LocalWarpPalette.current
     // Reading the version makes the deck recompose when sessions or drawer commands change.
     DeckBridge.version.intValue
     val act = DeckBridge.activity()
@@ -132,7 +131,7 @@ private fun DeckScreen() {
     var menu by remember { mutableStateOf<Pair<TerminalSession, String>?>(null) }
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
-            modifier = Modifier.fillMaxSize().background(DeckBg).systemBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp),
+            modifier = Modifier.fillMaxSize().background(palette.background).systemBarsPadding().padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(Gap),
         ) {
             Header(act)
@@ -174,13 +173,14 @@ private fun DeckScreen() {
 
 @Composable
 private fun SessionMenu(label: String, onRename: () -> Unit, onClose: () -> Unit, onDismiss: () -> Unit) {
+    val palette = LocalWarpPalette.current
     var confirmClose by remember { mutableStateOf(false) }
     Box(
-        modifier = Modifier.fillMaxSize().background(Color(0x99000000)).combinedClickable(onClick = onDismiss),
+        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.scrim).combinedClickable(onClick = onDismiss),
         contentAlignment = Alignment.Center,
     ) {
         Column(
-            modifier = Modifier.width(280.dp).clip(RoundedCornerShape(12.dp)).background(TileBg)
+            modifier = Modifier.width(280.dp).clip(RoundedCornerShape(12.dp)).background(palette.surfaceElevated)
                 .border(1.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp))
                 .combinedClickable(onClick = {}) // taps inside the card don't close it
                 .padding(vertical = 6.dp),
@@ -189,7 +189,7 @@ private fun SessionMenu(label: String, onRename: () -> Unit, onClose: () -> Unit
                 label, color = MaterialTheme.colorScheme.primary, fontSize = 13.sp, fontWeight = FontWeight.Bold,
                 maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
             )
-            MenuRow("Rename", Color(0xFFE6E1EE), onRename)
+            MenuRow("Rename", palette.textPrimary, onRename)
             if (confirmClose) {
                 Text(
                     text = "Close this session?", color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp,
@@ -203,12 +203,12 @@ private fun SessionMenu(label: String, onRename: () -> Unit, onClose: () -> Unit
                         confirmClose = false
                         onClose()
                     }
-                    MenuRow("Cancel", Color(0xFFB6B6B6)) { confirmClose = false }
+                    MenuRow("Cancel", palette.textSecondary) { confirmClose = false }
                 }
             } else {
                 MenuRow("Close session", MaterialTheme.colorScheme.error) { confirmClose = true }
             }
-            MenuRow("Cancel", Color(0xFFB6B6B6), onDismiss)
+            MenuRow("Cancel", palette.textSecondary, onDismiss)
         }
     }
 }
@@ -241,10 +241,16 @@ private fun Header(act: TermuxActivity?) {
             }
             HeaderIcon(Icons.Filled.Mic, "Speech to text") { act.triggerSpeechToTextFromUi() }
             HeaderIcon(Icons.Filled.Folder, "File manager") {
-                act.startActivity(android.content.Intent(act, com.termux.app.activities.FileManagerActivity::class.java))
+                val intent = Intent(act, FileManagerActivity::class.java)
+                if (!DeckBridge.openOnSecondScreen(act, intent)) {
+                    act.startActivity(intent)
+                }
             }
             HeaderIcon(Icons.Filled.Language, "Dev browser") {
-                act.startActivity(android.content.Intent(act, com.termux.app.activities.DevBrowserActivity::class.java))
+                val intent = Intent(act, DevBrowserActivity::class.java)
+                if (!DeckBridge.openOnSecondScreen(act, intent)) {
+                    act.startActivity(intent)
+                }
             }
             HeaderIcon(Icons.Filled.Settings, "Settings") { act.openSettingsFromUi() }
             HeaderIcon(Icons.Filled.Add, "New session") { act.performToolbarAction(R.id.btn_new_session) }
@@ -334,9 +340,9 @@ private fun Sessions(act: TermuxActivity, colW: Dp, onLongPress: (TerminalSessio
         Tile(width = colW, label = "New", labelColor = palette.textSecondary, bold = false,
             onClick = { act.performToolbarAction(R.id.btn_new_session) }) {
             Box(
-                modifier = Modifier.fillMaxSize().border(1.5.dp, TileBorder),
+                modifier = Modifier.fillMaxSize().border(1.5.dp, palette.borderStrong),
                 contentAlignment = Alignment.Center,
-            ) { Icon(Icons.Filled.Add, null, tint = Color(0xFFAAAAAA), modifier = Modifier.size(28.dp)) }
+            ) { Icon(Icons.Filled.Add, null, tint = palette.textSecondary, modifier = Modifier.size(28.dp)) }
         }
     }
 }
@@ -401,7 +407,7 @@ private fun ScrollPad(act: TermuxActivity, modifier: Modifier) {
     val stepPx = with(LocalDensity.current) { 24.dp.toPx() }
     val acc = remember { floatArrayOf(0f) }
     Box(
-        modifier = modifier.clip(RoundedCornerShape(8.dp)).background(TileBg)
+        modifier = modifier.clip(RoundedCornerShape(8.dp)).background(palette.surface)
             .border(1.dp, palette.borderStrong, RoundedCornerShape(8.dp))
             .pointerInput(Unit) {
                 detectVerticalDragGestures(onDragEnd = { acc[0] = 0f }) { change, dy ->
@@ -413,6 +419,6 @@ private fun ScrollPad(act: TermuxActivity, modifier: Modifier) {
             },
         contentAlignment = Alignment.Center,
     ) {
-        Text("▲\n\nScroll\npad\n\n▼", color = Color(0xFF8E8799), fontSize = 13.sp, textAlign = TextAlign.Center)
+        Text("▲\n\nScroll\npad\n\n▼", color = palette.textSecondary, fontSize = 13.sp, textAlign = TextAlign.Center)
     }
 }

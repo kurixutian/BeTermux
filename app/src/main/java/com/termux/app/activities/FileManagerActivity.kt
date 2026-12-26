@@ -152,12 +152,26 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
 import com.betermux.compose.MenuItemDivider
 import com.betermux.compose.BeTermuxComposeTheme
-import com.betermux.compose.outlinedMenuCard
 import com.betermux.theme.BackgroundImageStore
 import com.betermux.theme.LocalWarpPalette
 import com.betermux.theme.WarpBackground
+import com.betermux.theme.WarpDropdownMenu
+import com.betermux.theme.WarpSwitch
 import com.betermux.theme.warpSurface
+import com.betermux.workspace.FileActionSheet
+import com.betermux.workspace.FileClipboardStore
+import com.betermux.workspace.FileContextAction
 import com.betermux.workspace.FileTreeRepository
+import com.betermux.workspace.SharedClipboardOperation
+import com.betermux.workspace.SharedFileClipboardState
+import com.termux.app.activities.filemanager.calculateDirectorySizeSafe
+import com.termux.app.activities.filemanager.calculateSha256Hex
+import com.termux.app.activities.filemanager.copyDirectoryRecursiveSafe
+import com.termux.app.activities.filemanager.copyFilePreservingSymlink
+import com.termux.app.activities.filemanager.deleteRecursivelyNoFollow
+import com.termux.app.activities.filemanager.moveDirectoryRecursiveSafe
+import com.termux.app.activities.filemanager.resolveNonCollidingDestination
+import androidx.compose.runtime.collectAsState
 import com.termux.shared.android.PermissionUtils
 import com.termux.shared.termux.TermuxConstants
 import com.termux.shared.termux.file.TermuxFileUtils
@@ -220,8 +234,6 @@ class FileManagerActivity : AppCompatActivity() {
     }
 }
 
-private const val MAX_TEXT_SIZE = 2L * 1024 * 1024 // 2 MB text file editing limit
-
 private val CODE_EXTENSIONS = setOf(
     "sh", "bash", "zsh", "py", "js", "ts", "java", "kt", "c", "cpp", "h", "hpp",
     "rs", "go", "rb", "php", "html", "css", "xml", "json", "yaml", "yml", "toml",
@@ -246,22 +258,6 @@ enum class FileSortOption(val title: String) {
     TYPE_ASC("Type (Extension A to Z)")
 }
 
-internal enum class ClipboardOperation(val readyVerb: String, val confirmationLabel: String) {
-    COPY("copy", "Copy Here"),
-    MOVE("move", "Move Here")
-}
-
-internal data class FileClipboardState(
-    val pendingOperation: ClipboardOperation? = null,
-    val selectedItems: List<File> = emptyList()
-) {
-    fun readyTitle(): String {
-        val operation = pendingOperation ?: return ""
-        val count = selectedItems.size
-        return "$count ${if (count == 1) "item" else "items"} ready to ${operation.readyVerb}"
-    }
-}
-
 private const val PREFS_FILE_MANAGER = "betermux_file_manager"
 private const val PREF_KEY_SORT = "sort_option"
 private const val PREF_KEY_SHOW_HIDDEN = "show_hidden"
@@ -274,32 +270,23 @@ private fun FileManagerScreen(
     initialPath: String? = null,
 ) {
     val context = LocalContext.current
-    var activeFile by remember { mutableStateOf<File?>(null) }
     var refreshKey by remember { mutableIntStateOf(0) }
 
-    if (activeFile != null) {
-        FileViewerScreen(
-            file = activeFile!!,
-            onClose = { activeFile = null },
-            onFileChanged = { refreshKey++ }
-        )
-    } else {
-        FileBrowserScreen(
-            onExit = onExit,
-            onOpenFile = { file ->
-                val intent = Intent(context, TermuxActivity::class.java).apply {
-                    action = Intent.ACTION_VIEW
-                    putExtra("OPEN_FILE_PATH", file.absolutePath)
-                    addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                }
-                context.startActivity(intent)
-                (context as? Activity)?.finish()
-            },
-            refreshKey = refreshKey + resumeRefreshKey,
-            onRefresh = { refreshKey++ },
-            initialPath = initialPath
-        )
-    }
+    FileBrowserScreen(
+        onExit = onExit,
+        onOpenFile = { file ->
+            val intent = Intent(context, TermuxActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+                putExtra("OPEN_FILE_PATH", file.absolutePath)
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
+            context.startActivity(intent)
+            (context as? Activity)?.finish()
+        },
+        refreshKey = refreshKey + resumeRefreshKey,
+        onRefresh = { refreshKey++ },
+        initialPath = initialPath
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -360,13 +347,16 @@ private fun FileBrowserScreen(
     var showPinShortcutDialog by remember { mutableStateOf(false) }
     var pinShortcutLabel by remember { mutableStateOf("") }
     var shortcutPendingRemove by remember { mutableStateOf<FolderShortcut?>(null) }
-    val files = remember(currentDir, refreshKey, sortOption, showHidden, foldersFirst) {
-        try {
-            listDir(currentDir, sortOption, showHidden, foldersFirst)
-        } catch (e: SecurityException) {
-            emptyList()
-        } catch (e: Exception) {
-            emptyList()
+    var files by remember { mutableStateOf<List<File>>(emptyList()) }
+    LaunchedEffect(currentDir, refreshKey, sortOption, showHidden, foldersFirst) {
+        files = withContext(Dispatchers.IO) {
+            try {
+                listDir(currentDir, sortOption, showHidden, foldersFirst)
+            } catch (_: SecurityException) {
+                emptyList()
+            } catch (_: Exception) {
+                emptyList()
+            }
         }
     }
 
@@ -377,15 +367,17 @@ private fun FileBrowserScreen(
     var searchScopeRecursive by remember { mutableStateOf(false) } // false = current folder, true = recursive
     var showBreadcrumbs by remember { mutableStateOf(true) }
 
-    val displayedFiles = remember(files, searchQuery, isSearchActive, searchScopeRecursive, refreshKey) {
+    var displayedFiles by remember { mutableStateOf<List<File>>(emptyList()) }
+    LaunchedEffect(files, searchQuery, isSearchActive, searchScopeRecursive, currentDir, sortOption, showHidden, foldersFirst, refreshKey) {
         if (!isSearchActive || searchQuery.isBlank()) {
-            files
+            displayedFiles = files
         } else {
             val q = searchQuery.trim().lowercase()
-            if (searchScopeRecursive) {
-                // Recursive search - skip heavy directories
-                val allFiles = listDirRecursive(currentDir, sortOption, showHidden, foldersFirst)
-                allFiles.filter { it.name.lowercase().contains(q) }
+            displayedFiles = if (searchScopeRecursive) {
+                withContext(Dispatchers.IO) {
+                    listDirRecursive(currentDir, sortOption, showHidden, foldersFirst)
+                        .filter { it.name.lowercase().contains(q) }
+                }
             } else {
                 files.filter { it.name.lowercase().contains(q) }
             }
@@ -398,8 +390,8 @@ private fun FileBrowserScreen(
     var newFileTargetDir by remember { mutableStateOf<File?>(null) }
     var newFolderTargetDir by remember { mutableStateOf<File?>(null) }
 
-    // --- Phase 2: Core File Operations ---
-    var clipboardState by remember { mutableStateOf(FileClipboardState()) }
+    // --- Phase 2: Core File Operations (shared with RightFileDrawer) ---
+    val clipboardState by FileClipboardStore.state.collectAsState()
     var isMultiSelectMode by remember { mutableStateOf(false) }
     var selectedFiles by remember { mutableStateOf<Set<File>>(emptySet()) }
 
@@ -536,21 +528,29 @@ private fun FileBrowserScreen(
             Toast.makeText(context, validationError, Toast.LENGTH_SHORT).show()
             return
         }
-        if (newName != file.name) {
-            val newFile = File(file.parentFile, newName)
-            try {
-                if (file.renameTo(newFile)) {
-                    onRefresh()
-                    Toast.makeText(context, "Renamed to $newName", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(context, "Rename failed", Toast.LENGTH_SHORT).show()
-                }
-            } catch (e: Exception) {
-                Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
-            }
-        }
         renameFile = null
         renameText = ""
+        if (newName == file.name) return
+        coroutineScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    val newFile = File(file.parentFile, newName)
+                    if (file.renameTo(newFile)) Result.success(Unit)
+                    else Result.failure(IOException("Rename failed"))
+                } catch (e: Exception) {
+                    Result.failure(e)
+                }
+            }
+            result.fold(
+                onSuccess = {
+                    onRefresh()
+                    Toast.makeText(context, "Renamed to $newName", Toast.LENGTH_SHORT).show()
+                },
+                onFailure = { e ->
+                    Toast.makeText(context, e.message ?: "Rename failed", Toast.LENGTH_SHORT).show()
+                }
+            )
+        }
     }
 
     fun transferItemsToDir(
@@ -580,28 +580,29 @@ private fun FileBrowserScreen(
     }
 
     fun pasteFiles(destDir: File) {
-        val operation = clipboardState.pendingOperation ?: return
-        val itemsToPaste = clipboardState.selectedItems
+        val operation = clipboardState.operation ?: return
+        val itemsToPaste = clipboardState.items
         if (itemsToPaste.isEmpty()) return
-        transferItemsToDir(itemsToPaste, destDir, operation == ClipboardOperation.MOVE) { _, failCount ->
+        transferItemsToDir(itemsToPaste, destDir, operation == SharedClipboardOperation.MOVE) { _, failCount ->
+            val current = FileClipboardStore.current
             if (failCount == 0 &&
-                clipboardState.pendingOperation == operation &&
-                clipboardState.selectedItems == itemsToPaste
+                current.operation == operation &&
+                current.items == itemsToPaste
             ) {
-                clipboardState = FileClipboardState()
+                FileClipboardStore.clear()
             }
         }
     }
 
     // Multi-select batch operations
     fun copySelectedToClipboard() {
-        clipboardState = FileClipboardState(ClipboardOperation.COPY, selectedFiles.toList())
+        FileClipboardStore.setCopy(selectedFiles.toList())
         selectedFiles = emptySet()
         isMultiSelectMode = false
     }
 
     fun moveSelectedToClipboard() {
-        clipboardState = FileClipboardState(ClipboardOperation.MOVE, selectedFiles.toList())
+        FileClipboardStore.setMove(selectedFiles.toList())
         selectedFiles = emptySet()
         isMultiSelectMode = false
     }
@@ -769,7 +770,7 @@ private fun FileBrowserScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                Switch(
+                                WarpSwitch(
                                     checked = searchScopeRecursive,
                                     onCheckedChange = { searchScopeRecursive = it },
                                     modifier = Modifier.padding(start = 8.dp)
@@ -811,10 +812,9 @@ private fun FileBrowserScreen(
                         IconButton(onClick = { overflowOpen = true }) {
                             Icon(Icons.Filled.MoreVert, contentDescription = "More")
                         }
-                        DropdownMenu(
+                        WarpDropdownMenu(
                             expanded = overflowOpen,
-                            onDismissRequest = { overflowOpen = false },
-                            modifier = Modifier.outlinedMenuCard()
+                            onDismissRequest = { overflowOpen = false }
                         ) {
                             DropdownMenuItem(
                                 text = { Text("New File") },
@@ -853,12 +853,11 @@ private fun FileBrowserScreen(
                 }
         },
         bottomBar = {
-            val operation = clipboardState.pendingOperation
-            if (operation != null && clipboardState.selectedItems.isNotEmpty()) {
+            if (clipboardState.hasItems) {
                 ClipboardActionBar(
                     state = clipboardState,
                     onConfirm = { pasteFiles(currentDir) },
-                    onCancel = { clipboardState = FileClipboardState() }
+                    onCancel = { FileClipboardStore.clear() }
                 )
             } else if (isMultiSelectMode) {
                 MultiSelectActionBar(
@@ -1149,124 +1148,92 @@ private fun FileBrowserScreen(
             }
         }
     }
-    }
 
-    // --- File options dialog on long click ---
+    // --- Unified FileActionSheet on long click (hosted inside WarpBackground Box) ---
     optionsFile?.let { file ->
         val isDir = file.isDirectory
         val isArchive = isArchiveFile(file)
         val isApk = file.extension.lowercase() == "apk"
         val isDeb = file.extension.lowercase() == "deb"
         val isImage = file.extension.lowercase() in IMAGE_EXTENSIONS
-        data class ContextAction(
-            val label: String,
-            val icon: ImageVector,
-            val dividerBefore: Boolean = false
-        )
+        val parentDir = file.parentFile ?: currentDir
         val actions = buildList {
-            add(ContextAction("Open", Icons.AutoMirrored.Filled.OpenInNew))
+            add(FileContextAction("open", "Open", Icons.AutoMirrored.Filled.OpenInNew))
             if (!isDir) {
-                add(ContextAction("Open Externally", Icons.AutoMirrored.Filled.OpenInNew))
+                add(FileContextAction("open_ext", "Open Externally", Icons.AutoMirrored.Filled.OpenInNew))
             } else {
-                add(ContextAction("New File Here", Icons.AutoMirrored.Filled.NoteAdd))
-                add(ContextAction("New Folder Here", Icons.Filled.CreateNewFolder))
+                add(FileContextAction("new_file", "New File Here", Icons.AutoMirrored.Filled.NoteAdd))
+                add(FileContextAction("new_folder", "New Folder Here", Icons.Filled.CreateNewFolder))
             }
-            add(ContextAction("Share", Icons.Filled.Share))
-            add(ContextAction("Copy path", Icons.Filled.Link))
-            add(ContextAction("Rename", Icons.Filled.Edit))
-            add(ContextAction("Properties", Icons.Filled.Info))
-            add(ContextAction("Open Terminal Here", Icons.Filled.Terminal, dividerBefore = true))
-            if (isDir) {
-                add(ContextAction("cd to this folder", Icons.Filled.Terminal))
-            } else {
-                add(ContextAction("cd to this file path", Icons.Filled.Terminal))
-            }
+            add(FileContextAction("share", "Share", Icons.Filled.Share))
+            add(FileContextAction("copy_path", "Copy Path", Icons.Filled.Link))
+            add(FileContextAction("rename", "Rename", Icons.Filled.Edit))
+            add(FileContextAction("properties", "Properties", Icons.Filled.Info))
+            add(FileContextAction("open_terminal", "Open Terminal Here", Icons.Filled.Terminal, dividerBefore = true))
+            add(
+                FileContextAction(
+                    "cd_here",
+                    if (isDir) "cd to this folder" else "cd to this file path",
+                    Icons.Filled.Terminal
+                )
+            )
             if (isArchive) {
-                add(ContextAction("Extract Here", Icons.Filled.Unarchive))
-                add(ContextAction("Extract to Folder…", Icons.Filled.FolderOpen))
+                add(FileContextAction("extract_here", "Extract Here", Icons.Filled.Unarchive))
+                add(FileContextAction("extract_to", "Extract to Folder…", Icons.Filled.FolderOpen))
             }
-            if (isImage) add(ContextAction("Set as Wallpaper", Icons.Filled.Wallpaper))
-            if (isApk) add(ContextAction("Install APK", Icons.Filled.Android))
-            if (isDeb) add(ContextAction("Install DEB (pkg)", Icons.Filled.Android))
-            if (clipboardState.pendingOperation != null && clipboardState.selectedItems.isNotEmpty()) {
-                add(ContextAction("Paste Here", Icons.Filled.ContentPaste, dividerBefore = true))
+            if (isImage) add(FileContextAction("wallpaper", "Set as Wallpaper", Icons.Filled.Wallpaper))
+            if (isApk) add(FileContextAction("install_apk", "Install APK", Icons.Filled.Android))
+            if (isDeb) add(FileContextAction("install_deb", "Install DEB (pkg)", Icons.Filled.Android))
+            if (clipboardState.hasItems) {
+                add(FileContextAction("paste", "Paste Here", Icons.Filled.ContentPaste, dividerBefore = true))
             }
-            add(ContextAction("Copy", Icons.Filled.ContentCopy))
-            add(ContextAction("Move", Icons.AutoMirrored.Filled.DriveFileMove))
-            add(ContextAction("Copy to Downloads", Icons.Filled.Download))
-            add(ContextAction("Move to Downloads", Icons.Filled.Download))
-            add(ContextAction("Delete", Icons.Filled.Delete, dividerBefore = true))
+            add(FileContextAction("copy", "Copy", Icons.Filled.ContentCopy, dividerBefore = !clipboardState.hasItems))
+            add(FileContextAction("move", "Move", Icons.AutoMirrored.Filled.DriveFileMove))
+            add(FileContextAction("copy_downloads", "Copy to Downloads", Icons.Filled.Download))
+            add(FileContextAction("move_downloads", "Move to Downloads", Icons.Filled.Download))
+            add(FileContextAction("delete", "Delete", Icons.Filled.Delete, dividerBefore = true, isDanger = true))
         }
-        AlertDialog(
-            onDismissRequest = { optionsFile = null },
-            title = { Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            text = {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .widthIn(max = 360.dp)
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    actions.forEach { action ->
-                        if (action.dividerBefore) {
-                            HorizontalDivider(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
-                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
-                            )
-                        }
-                        FileContextActionRow(
-                            label = action.label,
-                            icon = action.icon,
-                            isDanger = action.label == "Delete",
-                            onClick = {
-                                optionsFile = null
-                                when (action.label) {
-                                    "Open" -> onOpenFile(file)
-                                    "Open Externally" -> if (!openExternalEditor(context, file)) {
-                                        Toast.makeText(context, "No external app found to open ${file.name}", Toast.LENGTH_SHORT).show()
-                                    }
-                                    "New File Here" -> newFileTargetDir = file
-                                    "New Folder Here" -> newFolderTargetDir = file
-                                    "Share" -> shareFileEntry(context, file)
-                                    "Copy path" -> copyPath(context, file)
-                                    "Copy" -> clipboardState = FileClipboardState(ClipboardOperation.COPY, listOf(file))
-                                    "Move" -> clipboardState = FileClipboardState(ClipboardOperation.MOVE, listOf(file))
-                                    "Copy to Downloads" -> transferItemsToDir(listOf(file), downloadsDir, isMove = false)
-                                    "Move to Downloads" -> transferItemsToDir(listOf(file), downloadsDir, isMove = true)
-                                    "Paste Here" -> pasteFiles(if (isDir) file else file.parentFile ?: currentDir)
-                                    "Rename" -> {
-                                        renameFile = file
-                                        renameText = file.name
-                                    }
-                                    "Properties" -> propertiesFile = file
-                                    "Open Terminal Here" -> openTerminalHere(context, if (isDir) file else file.parentFile ?: currentDir)
-                                    "cd to this folder" -> cdTerminalTo(context, file.absolutePath)
-                                    "cd to this file path" -> file.parentFile?.let { cdTerminalTo(context, it.absolutePath) }
-                                    "Extract Here" -> extractArchiveHere(file, currentDir)
-                                    "Extract to Folder…" -> {
-                                        showExtractDialog = true
-                                        extractDialogFile = file
-                                    }
-                                    "Install APK" -> installApk(context, file)
-                                    "Install DEB (pkg)" -> installDeb(context, file)
-                                    "Set as Wallpaper" -> coroutineScope.launch { setWallpaperFromFile(context, file) }
-                                    "Delete" -> deleteFile = file
-                                }
-                            }
-                        )
+        FileActionSheet(
+            title = file.name,
+            subtitle = if (isDir) "Folder" else friendlyPath(file.absolutePath, homeDir, sdcardDir),
+            actions = actions,
+            onDismiss = { optionsFile = null },
+            onAction = { action ->
+                optionsFile = null
+                when (action.id) {
+                    "open" -> onOpenFile(file)
+                    "open_ext" -> if (!openExternalEditor(context, file)) {
+                        Toast.makeText(context, "No external app found to open ${file.name}", Toast.LENGTH_SHORT).show()
                     }
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.End
-                    ) {
-                        TextButton(onClick = { optionsFile = null }) { Text("Cancel") }
+                    "new_file" -> newFileTargetDir = file
+                    "new_folder" -> newFolderTargetDir = file
+                    "share" -> shareFileEntry(context, file)
+                    "copy_path" -> copyPath(context, file)
+                    "copy" -> FileClipboardStore.setCopy(listOf(file))
+                    "move" -> FileClipboardStore.setMove(listOf(file))
+                    "copy_downloads" -> transferItemsToDir(listOf(file), downloadsDir, isMove = false)
+                    "move_downloads" -> transferItemsToDir(listOf(file), downloadsDir, isMove = true)
+                    "paste" -> pasteFiles(if (isDir) file else parentDir)
+                    "rename" -> {
+                        renameFile = file
+                        renameText = file.name
                     }
+                    "properties" -> propertiesFile = file
+                    "open_terminal" -> openTerminalHere(context, if (isDir) file else parentDir)
+                    "cd_here" -> cdTerminalTo(context, if (isDir) file.absolutePath else parentDir.absolutePath)
+                    "extract_here" -> extractArchiveHere(file, parentDir)
+                    "extract_to" -> {
+                        showExtractDialog = true
+                        extractDialogFile = file
+                    }
+                    "install_apk" -> installApk(context, file)
+                    "install_deb" -> installDeb(context, file)
+                    "wallpaper" -> coroutineScope.launch { setWallpaperFromFile(context, file) }
+                    "delete" -> deleteFile = file
                 }
-            },
-            confirmButton = {},
-            dismissButton = {},
+            }
         )
+    }
     }
 
     // --- Delete confirmation ---
@@ -1277,15 +1244,17 @@ private fun FileBrowserScreen(
             text = { Text("Delete \"${file.name}\"?") },
             confirmButton = {
                 TextButton(onClick = {
-                    val ok = deleteRecursive(file)
                     deleteFile = null
-                    if (ok) {
-                        onRefresh()
-                        Toast.makeText(context, "Deleted", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(context, "Delete failed", Toast.LENGTH_SHORT).show()
+                    coroutineScope.launch {
+                        val ok = withContext(Dispatchers.IO) { deleteRecursive(file) }
+                        if (ok) {
+                            onRefresh()
+                            Toast.makeText(context, "Deleted", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(context, "Delete failed", Toast.LENGTH_SHORT).show()
+                        }
                     }
-                }) { Text("Delete") }
+                }) { Text("Delete", color = LocalWarpPalette.current.error) }
             },
             dismissButton = { TextButton(onClick = { deleteFile = null }) { Text("Cancel") } },
         )
@@ -1304,12 +1273,24 @@ private fun FileBrowserScreen(
                     return@NameEntryDialog
                 }
                 newFileTargetDir = null
-                val f = File(targetDir, name.trim())
-                try {
-                    if (f.createNewFile()) onRefresh()
-                    else Toast.makeText(context, "File already exists", Toast.LENGTH_SHORT).show()
-                } catch (e: Exception) {
-                    Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
+                coroutineScope.launch {
+                    val result = withContext(Dispatchers.IO) {
+                        try {
+                            val f = File(targetDir, name.trim())
+                            Result.success(f.createNewFile())
+                        } catch (e: Exception) {
+                            Result.failure(e)
+                        }
+                    }
+                    result.fold(
+                        onSuccess = { created ->
+                            if (created) onRefresh()
+                            else Toast.makeText(context, "File already exists", Toast.LENGTH_SHORT).show()
+                        },
+                        onFailure = { e ->
+                            Toast.makeText(context, "Error: ${e.message}", Toast.LENGTH_SHORT).show()
+                        }
+                    )
                 }
             },
         )
@@ -1328,9 +1309,17 @@ private fun FileBrowserScreen(
                     return@NameEntryDialog
                 }
                 newFolderTargetDir = null
-                val f = File(targetDir, name.trim())
-                if (f.mkdir()) onRefresh()
-                else Toast.makeText(context, "Could not create folder", Toast.LENGTH_SHORT).show()
+                coroutineScope.launch {
+                    val created = withContext(Dispatchers.IO) {
+                        try {
+                            File(targetDir, name.trim()).mkdir()
+                        } catch (_: Exception) {
+                            false
+                        }
+                    }
+                    if (created) onRefresh()
+                    else Toast.makeText(context, "Could not create folder", Toast.LENGTH_SHORT).show()
+                }
             },
         )
     }
@@ -1542,7 +1531,7 @@ private fun FileBrowserScreen(
                             Text("Show hidden files", style = MaterialTheme.typography.bodyMedium)
                             Text("Include files and folders starting with .", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Switch(
+                        WarpSwitch(
                             checked = showHidden,
                             onCheckedChange = { newVal ->
                                 showHidden = newVal
@@ -1568,7 +1557,7 @@ private fun FileBrowserScreen(
                             Text("Keep folders on top", style = MaterialTheme.typography.bodyMedium)
                             Text("Group directories before regular files", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Switch(
+                        WarpSwitch(
                             checked = foldersFirst,
                             onCheckedChange = { newVal ->
                                 foldersFirst = newVal
@@ -1622,46 +1611,43 @@ private fun FileRow(
             )
         }
         
-        // Main file icon
-        when {
-            isDir -> Icon(
-                Icons.Filled.Folder,
-                contentDescription = "Folder",
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(24.dp)
-            )
-            ext in CODE_EXTENSIONS -> Icon(
-                Icons.Filled.Code,
-                contentDescription = "Code file",
-                tint = MaterialTheme.colorScheme.secondary,
-                modifier = Modifier.size(24.dp)
-            )
-            ext in IMAGE_EXTENSIONS -> Icon(
-                Icons.Filled.Image,
-                contentDescription = "Image file",
-                tint = Color(0xFF81C784),
-                modifier = Modifier.size(24.dp)
-            )
-            else -> Icon(
-                Icons.Filled.Description,
-                contentDescription = "File",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(24.dp)
-            )
-        }
-        
-        // Symlink badge overlay (use offset instead of negative padding)
-        if (isSymlink) {
-            Box(
-                modifier = Modifier
-                    .size(16.dp)
-                    .offset(x = -8.dp, y = -8.dp)
-            ) {
+        // Main file icon with properly contained symlink badge (no negative offset gap)
+        Box(modifier = Modifier.size(28.dp)) {
+            when {
+                isDir -> Icon(
+                    Icons.Filled.Folder,
+                    contentDescription = "Folder",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(24.dp).align(Alignment.CenterStart)
+                )
+                ext in CODE_EXTENSIONS -> Icon(
+                    Icons.Filled.Code,
+                    contentDescription = "Code file",
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(24.dp).align(Alignment.CenterStart)
+                )
+                ext in IMAGE_EXTENSIONS -> Icon(
+                    Icons.Filled.Image,
+                    contentDescription = "Image file",
+                    tint = LocalWarpPalette.current.success,
+                    modifier = Modifier.size(24.dp).align(Alignment.CenterStart)
+                )
+                else -> Icon(
+                    Icons.Filled.Description,
+                    contentDescription = "File",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(24.dp).align(Alignment.CenterStart)
+                )
+            }
+            if (isSymlink) {
                 Icon(
                     Icons.Filled.Link,
                     contentDescription = "Symbolic link",
                     tint = MaterialTheme.colorScheme.tertiary,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier
+                        .size(13.dp)
+                        .align(Alignment.BottomEnd)
+                        .background(LocalWarpPalette.current.surface, RoundedCornerShape(50))
                 )
             }
         }
@@ -1687,729 +1673,6 @@ private fun FileRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-    }
-}
-
-@Composable
-private fun FileViewerScreen(
-    file: File,
-    onClose: () -> Unit,
-    onFileChanged: () -> Unit,
-) {
-    val isImg = remember(file) { isImageFile(file) }
-    val isTxt = remember(file) { isTextFile(file) }
-    val isMd = remember(file) {
-        val ext = file.name.substringAfterLast('.', "").lowercase()
-        ext == "md" || ext == "markdown"
-    }
-
-    when {
-        isImg -> ImageViewer(file = file, onClose = onClose)
-        isMd -> MarkdownViewer(file = file, onClose = onClose, onSaved = onFileChanged)
-        isTxt || file.length() <= MAX_TEXT_SIZE -> TextEditorView(file = file, onClose = onClose, onSaved = onFileChanged)
-        else -> BinaryFileInfoView(file = file, onClose = onClose)
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun MarkdownViewer(
-    file: File,
-    onClose: () -> Unit,
-    onSaved: () -> Unit,
-) {
-    val context = LocalContext.current
-    var initialText by remember(file) { mutableStateOf(readFile(file)) }
-    var text by remember(file) { mutableStateOf(initialText) }
-    val isModified = text != initialText
-    var showPreview by remember { mutableStateOf(true) }
-    var confirmExitDialog by remember { mutableStateOf(false) }
-
-    fun tryExit() {
-        if (isModified) {
-            confirmExitDialog = true
-        } else {
-            onClose()
-        }
-    }
-
-    BackHandler { tryExit() }
-
-    WarpBackground {
-        val warpPalette = LocalWarpPalette.current
-        Scaffold(
-            containerColor = Color.Transparent,
-            topBar = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                        .warpSurface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = warpPalette.surface,
-                            borderColor = warpPalette.borderSubtle,
-                        )
-                ) {
-                        TopAppBar(
-                            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
-                            title = {
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                file.name,
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (isModified) {
-                                Spacer(Modifier.width(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primary)
-                                )
-                            }
-                        }
-                        Text(
-                            if (showPreview) "Preview (Markdown + Mermaid)" else "Edit Markdown",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = { tryExit() }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { showPreview = !showPreview }) {
-                        Icon(
-                            if (showPreview) Icons.Filled.Edit else Icons.Filled.Visibility,
-                            contentDescription = if (showPreview) "Edit" else "Preview",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-
-                    if (!showPreview) {
-                        IconButton(
-                            onClick = {
-                                try {
-                                    file.writeText(text)
-                                    initialText = text
-                                    onSaved()
-                                    Toast.makeText(context, "Saved", Toast.LENGTH_SHORT).show()
-                                } catch (e: Exception) {
-                                    Toast.makeText(context, "Save error: ${e.message}", Toast.LENGTH_LONG).show()
-                                }
-                            },
-                            enabled = isModified
-                        ) {
-                            Icon(
-                                Icons.Filled.Save,
-                                contentDescription = "Save",
-                                tint = if (isModified) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
-                            )
-                        }
-                    } else {
-                        IconButton(onClick = { shareFileEntry(context, file) }) {
-                            Icon(Icons.Filled.Share, contentDescription = "Share")
-                        }
-                    }
-                }
-            )
-            }
-        }
-    ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-        ) {
-            if (showPreview) {
-                val html = remember(text) { buildMarkdownHtml(text) }
-                AndroidView(
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            settings.apply {
-                                javaScriptEnabled = true
-                                domStorageEnabled = true
-                                allowFileAccess = true
-                                setSupportZoom(true)
-                                builtInZoomControls = true
-                                displayZoomControls = false
-                                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                            }
-                            setBackgroundColor(0xFF0D1117.toInt())
-                        }
-                    },
-                    update = { wv ->
-                        wv.loadDataWithBaseURL("https://localhost/", html, "text/html", "UTF-8", null)
-                    },
-                    onRelease = { wv ->
-                        try {
-                            wv.stopLoading()
-                            wv.loadUrl("about:blank")
-                            wv.destroy()
-                        } catch (ignored: Exception) {}
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                BasicTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    textStyle = TextStyle(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        lineHeight = 18.sp
-                    ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(16.dp)
-                        .verticalScroll(rememberScrollState())
-                )
-            }
-        }
-    }
-    }
-
-    if (confirmExitDialog) {
-        AlertDialog(
-            onDismissRequest = { confirmExitDialog = false },
-            title = { Text("Discard changes?") },
-            text = { Text("You have unsaved changes in ${file.name}.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmExitDialog = false
-                    onClose()
-                }) { Text("Discard", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmExitDialog = false }) { Text("Keep Editing") }
-            }
-        )
-    }
-}
-
-private fun buildMarkdownHtml(markdown: String): String {
-    val escapedJson = org.json.JSONObject.quote(markdown)
-    return """
-        <!DOCTYPE html>
-        <html>
-        <head>
-        <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes">
-        <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-        <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
-        <style>
-        body {
-            background-color: #0d1117;
-            color: #c9d1d9;
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-            font-size: 15px;
-            line-height: 1.6;
-            margin: 0;
-            padding: 16px;
-            word-wrap: break-word;
-        }
-        h1, h2, h3, h4, h5, h6 {
-            color: #58a6ff;
-            font-weight: 600;
-            margin-top: 24px;
-            margin-bottom: 12px;
-            border-bottom: 1px solid #21262d;
-            padding-bottom: 6px;
-        }
-        code {
-            background-color: #161b22;
-            color: #ff7b72;
-            padding: 2px 6px;
-            border-radius: 4px;
-            font-family: monospace;
-            font-size: 85%;
-        }
-        pre {
-            background-color: #161b22;
-            border: 1px solid #30363d;
-            border-radius: 6px;
-            padding: 12px;
-            overflow-x: auto;
-        }
-        pre code {
-            background-color: transparent;
-            color: #c9d1d9;
-            padding: 0;
-        }
-        table {
-            border-collapse: collapse;
-            width: 100%;
-            margin: 16px 0;
-        }
-        th, td {
-            border: 1px solid #30363d;
-            padding: 8px 12px;
-        }
-        th {
-            background-color: #161b22;
-            color: #f0f6fc;
-        }
-        blockquote {
-            border-left: 4px solid #388bfd;
-            color: #8b949e;
-            margin: 0;
-            padding-left: 12px;
-        }
-        a {
-            color: #58a6ff;
-            text-decoration: none;
-        }
-        .mermaid {
-            background: #161b22;
-            border: 1px solid #30363d;
-            border-radius: 8px;
-            padding: 16px;
-            margin: 16px 0;
-            display: flex;
-            justify-content: center;
-            overflow-x: auto;
-        }
-        </style>
-        </head>
-        <body>
-        <div id="content"></div>
-        <script>
-        const rawMd = $escapedJson;
-        try {
-            if (typeof marked !== 'undefined') {
-                const renderer = new marked.Renderer();
-                const origCode = renderer.code.bind(renderer);
-                renderer.code = function(code, lang, escaped) {
-                    if (lang === 'mermaid') {
-                        return '<div class="mermaid">' + code + '</div>';
-                    }
-                    return origCode(code, lang, escaped);
-                };
-                document.getElementById('content').innerHTML = marked.parse(rawMd, { renderer: renderer });
-                if (typeof mermaid !== 'undefined') {
-                    mermaid.initialize({ startOnLoad: false, theme: 'dark' });
-                    mermaid.run({ querySelector: '.mermaid' });
-                }
-            } else {
-                document.getElementById('content').innerHTML = '<pre>' + rawMd.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</pre>';
-            }
-        } catch (e) {
-            document.getElementById('content').innerHTML = '<pre>' + rawMd.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</pre>';
-        }
-        </script>
-        </body>
-        </html>
-    """.trimIndent()
-}
-
-private fun decodeSampledBitmap(file: File, reqWidth: Int = 2048, reqHeight: Int = 2048): Bitmap? {
-    return try {
-        val options = BitmapFactory.Options().apply {
-            inJustDecodeBounds = true
-        }
-        BitmapFactory.decodeFile(file.absolutePath, options)
-        if (options.outWidth <= 0 || options.outHeight <= 0) return null
-
-        var inSampleSize = 1
-        if (options.outHeight > reqHeight || options.outWidth > reqWidth) {
-            val halfHeight = options.outHeight / 2
-            val halfWidth = options.outWidth / 2
-            while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
-                inSampleSize *= 2
-            }
-        }
-
-        val decodeOptions = BitmapFactory.Options().apply {
-            this.inSampleSize = inSampleSize
-            inPreferredConfig = Bitmap.Config.ARGB_8888
-        }
-        BitmapFactory.decodeFile(file.absolutePath, decodeOptions)
-    } catch (_: Throwable) {
-        null
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ImageViewer(file: File, onClose: () -> Unit) {
-    val context = LocalContext.current
-    val bitmap = remember(file) {
-        decodeSampledBitmap(file)?.asImageBitmap()
-    }
-
-    BackHandler { onClose() }
-
-    WarpBackground {
-        val warpPalette = LocalWarpPalette.current
-        Scaffold(
-            containerColor = Color.Transparent,
-            topBar = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                        .warpSurface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = warpPalette.surface,
-                            borderColor = warpPalette.borderSubtle,
-                        )
-                ) {
-                        TopAppBar(
-                            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
-                            title = {
-                    Column {
-                        Text(file.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(formatSize(file.length()), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = onClose) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    IconButton(onClick = { shareFileEntry(context, file) }) {
-                        Icon(Icons.Filled.Share, contentDescription = "Share")
-                    }
-                }
-            )
-            }
-        }
-    ) { padding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .background(Color(0xFF0C0E11)),
-            contentAlignment = Alignment.Center
-        ) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = file.name,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(16.dp)
-                )
-            } else {
-                Text("Unable to render image preview", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-    }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun TextEditorView(
-    file: File,
-    onClose: () -> Unit,
-    onSaved: () -> Unit,
-) {
-    val context = LocalContext.current
-    var initialText by remember(file) { mutableStateOf(readFile(file)) }
-    var text by remember(file) { mutableStateOf(initialText) }
-    val isModified = text != initialText
-    var lineWrap by remember { mutableStateOf(true) }
-    var overflowOpen by remember { mutableStateOf(false) }
-    var confirmExitDialog by remember { mutableStateOf(false) }
-
-    fun tryExit() {
-        if (isModified) {
-            confirmExitDialog = true
-        } else {
-            onClose()
-        }
-    }
-
-    BackHandler { tryExit() }
-
-    WarpBackground {
-        val warpPalette = LocalWarpPalette.current
-        Scaffold(
-            containerColor = Color.Transparent,
-            topBar = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                        .warpSurface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = warpPalette.surface,
-                            borderColor = warpPalette.borderSubtle,
-                        )
-                ) {
-                        TopAppBar(
-                            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
-                            title = {
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                file.name,
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (isModified) {
-                                Spacer(Modifier.width(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primary)
-                                )
-                            }
-                        }
-                        Text(
-                            friendlyPath(file.parent ?: ""),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                },
-                navigationIcon = {
-                    IconButton(onClick = { tryExit() }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                },
-                actions = {
-                    IconButton(
-                        onClick = {
-                            try {
-                                file.writeText(text)
-                                initialText = text
-                                onSaved()
-                                Toast.makeText(context, "Saved", Toast.LENGTH_SHORT).show()
-                            } catch (e: Exception) {
-                                Toast.makeText(context, "Save error: ${e.message}", Toast.LENGTH_LONG).show()
-                            }
-                        },
-                        enabled = isModified
-                    ) {
-                        Icon(
-                            Icons.Filled.Save,
-                            contentDescription = "Save",
-                            tint = if (isModified) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
-                        )
-                    }
-                    IconButton(onClick = { overflowOpen = true }) {
-                        Icon(Icons.Filled.MoreVert, contentDescription = "More")
-                    }
-                    DropdownMenu(
-                        expanded = overflowOpen,
-                        onDismissRequest = { overflowOpen = false },
-                        modifier = Modifier.outlinedMenuCard()
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text(if (lineWrap) "Disable word wrap" else "Enable word wrap") },
-                            onClick = { lineWrap = !lineWrap; overflowOpen = false }
-                        )
-                        MenuItemDivider()
-                        DropdownMenuItem(
-                            text = { Text("Share file") },
-                            onClick = { overflowOpen = false; shareFileEntry(context, file) }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Copy path") },
-                            onClick = { overflowOpen = false; copyPath(context, file) }
-                        )
-                    }
-                }
-            )
-            }
-        },
-        bottomBar = {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    val lineCount = remember(text) { text.count { it == '\n' } + 1 }
-                    Text(
-                        "$lineCount lines · ${text.length} chars",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        if (isModified) "● Modified" else "UTF-8",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (isModified) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-    ) { padding ->
-        val vScroll = rememberScrollState()
-        val hScroll = rememberScrollState()
-
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .background(Color(0xFF0F1115))
-        ) {
-            val lines = remember(text) { text.lines() }
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(vScroll)
-            ) {
-                // Line numbers gutter
-                Column(
-                    modifier = Modifier
-                        .background(Color(0xFF14171D))
-                        .padding(horizontal = 8.dp, vertical = 12.dp),
-                    horizontalAlignment = Alignment.End
-                ) {
-                    lines.indices.forEach { index ->
-                        Text(
-                            text = "${index + 1}",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.sp,
-                            color = Color(0xFF5A6270),
-                            lineHeight = 20.sp
-                        )
-                    }
-                }
-
-                // Text / Code editor input
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .then(if (!lineWrap) Modifier.horizontalScroll(hScroll) else Modifier)
-                        .padding(horizontal = 12.dp, vertical = 12.dp)
-                ) {
-                    BasicTextField(
-                        value = text,
-                        onValueChange = { text = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        textStyle = TextStyle(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            lineHeight = 20.sp
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary)
-                    )
-                }
-            }
-        }
-    }
-    }
-
-    if (confirmExitDialog) {
-        AlertDialog(
-            onDismissRequest = { confirmExitDialog = false },
-            title = { Text("Unsaved Changes") },
-            text = { Text("You have unsaved changes in \"${file.name}\". Discard them?") },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmExitDialog = false
-                    onClose()
-                }) { Text("Discard") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmExitDialog = false }) { Text("Keep Editing") }
-            }
-        )
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun BinaryFileInfoView(
-    file: File,
-    onClose: () -> Unit,
-) {
-    val context = LocalContext.current
-    var forceText by remember { mutableStateOf(false) }
-
-    if (forceText) {
-        TextEditorView(file = file, onClose = onClose, onSaved = {})
-        return
-    }
-
-    BackHandler { onClose() }
-
-    WarpBackground {
-        val warpPalette = LocalWarpPalette.current
-        Scaffold(
-            containerColor = Color.Transparent,
-            topBar = {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                        .warpSurface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = warpPalette.surface,
-                            borderColor = warpPalette.borderSubtle,
-                        )
-                ) {
-                        TopAppBar(
-                            colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
-                            title = { Text(file.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                navigationIcon = {
-                    IconButton(onClick = onClose) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
-                }
-            )
-            }
-        }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .padding(24.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Icon(
-                Icons.Filled.Description,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(64.dp)
-            )
-            Spacer(Modifier.height(16.dp))
-            Text(file.name, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
-            Spacer(Modifier.height(6.dp))
-            Text(
-                formatSize(file.length()),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(Modifier.height(28.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = { forceText = true }) {
-                    Text("Open as Text")
-                }
-                OutlinedButton(onClick = { openWithSystem(context, file) }) {
-                    Text("Open in App")
-                }
-            }
-        }
-    }
     }
 }
 
@@ -2565,28 +1828,6 @@ private fun expandPath(input: String, currentDir: File, homeDir: File): String? 
     }
 }
 
-private fun isImageFile(file: File): Boolean {
-    if (file.isDirectory) return false
-    val ext = file.name.substringAfterLast('.', "").lowercase()
-    return ext in IMAGE_EXTENSIONS
-}
-
-private fun isTextFile(file: File): Boolean {
-    if (file.isDirectory) return false
-    val name = file.name.lowercase()
-    if (!name.contains(".")) {
-        return name.startsWith(".") || name == "makefile" || name == "dockerfile" || name == "license" || name == "readme"
-    }
-    val ext = name.substringAfterLast('.')
-    return ext in TEXT_EXTENSIONS
-}
-
-private fun readFile(file: File): String = try {
-    file.readText()
-} catch (e: Exception) {
-    ""
-}
-
 /**
  * Validates a single file, folder, or archive entry name against blank values,
  * path separators, traversal segments, and null bytes.
@@ -2678,8 +1919,8 @@ private fun Breadcrumbs(
                         )
                     ),
                     style = MaterialTheme.typography.bodyMedium,
+                    maxLines = 1,
                     modifier = Modifier
-                        .fillMaxWidth(if (isLast) 1f else 0f)
                         .clickable { onNavigate(segment.path) }
                         .padding(horizontal = 2.dp)
                 )
@@ -2690,7 +1931,7 @@ private fun Breadcrumbs(
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.padding(horizontal = 2.dp)
                 )
             }
         }
@@ -2735,11 +1976,11 @@ private fun getPathSegments(
 // Compact docked clipboard action bar
 @Composable
 private fun ClipboardActionBar(
-    state: FileClipboardState,
+    state: SharedFileClipboardState,
     onConfirm: () -> Unit,
     onCancel: () -> Unit
 ) {
-    val operation = requireNotNull(state.pendingOperation)
+    val operation = requireNotNull(state.operation)
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -2790,50 +2031,15 @@ private fun ClipboardActionBar(
                     )
                 ) {
                     Icon(
-                        imageVector = if (operation == ClipboardOperation.COPY) Icons.Filled.ContentCopy else Icons.AutoMirrored.Filled.DriveFileMove,
+                        imageVector = if (operation == SharedClipboardOperation.COPY) Icons.Filled.ContentCopy else Icons.AutoMirrored.Filled.DriveFileMove,
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(operation.confirmationLabel)
+                    Text(operation.pasteLabel)
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun FileContextActionRow(
-    label: String,
-    icon: ImageVector,
-    isDanger: Boolean,
-    onClick: () -> Unit
-) {
-    val contentColor = if (isDanger) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 8.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .clickable(role = Role.Button, onClick = onClick)
-            .heightIn(min = 48.dp)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = contentColor,
-            modifier = Modifier.size(20.dp)
-        )
-        Spacer(modifier = Modifier.width(12.dp))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            color = contentColor,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
     }
 }
 
@@ -2950,7 +2156,7 @@ internal fun PropertiesDialog(
                         TextButton(onClick = {
                             isCalculatingSize = true
                             coroutineScope.launch {
-                                val size = calculateDirectorySize(file)
+                                val size = withContext(Dispatchers.IO) { calculateDirectorySizeSafe(file) }
                                 dirSize = size
                                 isCalculatingSize = false
                             }
@@ -2974,7 +2180,7 @@ internal fun PropertiesDialog(
                             TextButton(onClick = {
                                 isCalculatingHash = true
                                 coroutineScope.launch {
-                                    val hash = calculateSHA256(file)
+                                    val hash = withContext(Dispatchers.IO) { calculateSha256Hex(file) }
                                     sha256 = hash
                                     isCalculatingHash = false
                                 }
@@ -3176,32 +2382,6 @@ private suspend fun calculateSHA256(file: File): String = withContext(Dispatcher
     }
 }
 
-// Calculate directory size recursively (bounded depth, cycle detection)
-private fun calculateDirectorySize(dir: File, maxDepth: Int = 20): Long {
-    var totalSize = 0L
-    val visited = mutableSetOf<String>()
-    val stack = mutableListOf<Pair<File, Int>>()
-    stack.add(dir to 0)
-
-    while (stack.isNotEmpty()) {
-        val (currentDir, depth) = stack.removeAt(stack.lastIndex)
-        if (depth > maxDepth) continue
-
-        val canonicalPath = try { currentDir.canonicalPath } catch (e: Exception) { currentDir.absolutePath }
-        if (!visited.add(canonicalPath)) continue
-
-        val files = currentDir.listFiles() ?: continue
-        for (file in files) {
-            if (file.isDirectory) {
-                stack.add(file to (depth + 1))
-            } else {
-                totalSize += file.length()
-            }
-        }
-    }
-    return totalSize
-}
-
 private fun applyPermissions(context: Context, file: File, perms: String) {
     try {
         val permSet = mutableSetOf<PosixFilePermission>()
@@ -3227,519 +2407,33 @@ private fun applyPermissions(context: Context, file: File, perms: String) {
     }
 }
 
-// ============================================================
-// ARCHIVE UTILITIES (Phase 2c)
-// ============================================================
+// Archive operations live in com.termux.app.activities.filemanager.FileManagerArchiveOps
+typealias ArchiveType = com.termux.app.activities.filemanager.ArchiveType
+typealias ArchiveEntry = com.termux.app.activities.filemanager.ArchiveEntry
 
-enum class ArchiveType(val extensions: List<String>, val description: String, val creatable: Boolean = true) {
-    ZIP(listOf("zip"), "ZIP Archive"),
-    TAR_GZ(listOf("tar.gz", "tgz"), "Compressed TAR (gzip)"),
-    TAR_XZ(listOf("tar.xz", "txz"), "Compressed TAR (xz)"),
-    TAR(listOf("tar"), "TAR Archive"),
-    DEB(listOf("deb"), "Debian Package", false),
-    UNKNOWN(emptyList(), "Unknown", false)
-}
+fun detectArchiveType(file: File): ArchiveType =
+    com.termux.app.activities.filemanager.detectArchiveType(file)
 
-data class ArchiveEntry(
-    val name: String,
-    val size: Long,
-    val isDirectory: Boolean,
-    val lastModified: Long,
-    val permissions: String? = null
-)
+fun isArchiveFile(file: File): Boolean =
+    com.termux.app.activities.filemanager.isArchiveFile(file)
 
-fun detectArchiveType(file: File): ArchiveType {
-    val name = file.name.lowercase()
-    return when {
-        name.endsWith(".zip") -> ArchiveType.ZIP
-        name.endsWith(".tar.gz") || name.endsWith(".tgz") -> ArchiveType.TAR_GZ
-        name.endsWith(".tar.xz") || name.endsWith(".txz") -> ArchiveType.TAR_XZ
-        name.endsWith(".tar") -> ArchiveType.TAR
-        name.endsWith(".deb") -> ArchiveType.DEB
-        else -> ArchiveType.UNKNOWN
-    }
-}
+fun listArchiveContents(file: File): List<ArchiveEntry> =
+    com.termux.app.activities.filemanager.listArchiveContents(file)
 
-fun isArchiveFile(file: File): Boolean {
-    return detectArchiveType(file) != ArchiveType.UNKNOWN
-}
+fun extractArchive(file: File, destDir: File, onProgress: ((String, Int, Int) -> Unit)? = null): Boolean =
+    com.termux.app.activities.filemanager.extractArchive(file, destDir, onProgress)
 
-// List archive contents without extracting
-fun listArchiveContents(file: File): List<ArchiveEntry> {
-    val type = detectArchiveType(file)
-    return when (type) {
-        ArchiveType.ZIP -> listZipContents(file)
-        ArchiveType.TAR_GZ -> listTarContents(file, true)
-        ArchiveType.TAR_XZ -> listTarContents(file, true, true)
-        ArchiveType.TAR -> listTarContents(file, false)
-        ArchiveType.DEB -> listDebContents(file)
-        else -> emptyList()
-    }
-}
+fun createArchive(files: List<File>, destFile: File, type: ArchiveType, onProgress: ((String, Int, Int) -> Unit)? = null): Boolean =
+    com.termux.app.activities.filemanager.createArchive(files, destFile, type, onProgress)
 
-// Extract archive to destination directory
-fun extractArchive(file: File, destDir: File, onProgress: ((String, Int, Int) -> Unit)? = null): Boolean {
-    val type = detectArchiveType(file)
-    return when (type) {
-        ArchiveType.ZIP -> extractZip(file, destDir, onProgress)
-        ArchiveType.TAR_GZ -> extractTar(file, destDir, true, onProgress)
-        ArchiveType.TAR_XZ -> extractTar(file, destDir, true, onProgress, true)
-        ArchiveType.TAR -> extractTar(file, destDir, false, onProgress)
-        ArchiveType.DEB -> extractDeb(file, destDir, onProgress)
-        else -> false
-    }
-}
-
-// Create archive from files
-fun createArchive(files: List<File>, destFile: File, type: ArchiveType, onProgress: ((String, Int, Int) -> Unit)? = null): Boolean {
-    if (!type.creatable) return false
-    return when (type) {
-        ArchiveType.ZIP -> createZip(files, destFile, onProgress)
-        ArchiveType.TAR_GZ -> createTarGz(files, destFile, onProgress)
-        ArchiveType.TAR -> createTar(files, destFile, onProgress)
-        else -> false
-    }
-}
-
-// ===== ZIP Implementation =====
-private fun listZipContents(file: File): List<ArchiveEntry> {
-    val entries = mutableListOf<ArchiveEntry>()
-    try {
-        java.util.zip.ZipFile(file).use { zipFile ->
-            val enumeration = zipFile.entries()
-            while (enumeration.hasMoreElements()) {
-                val entry = enumeration.nextElement()
-                entries.add(ArchiveEntry(
-                    name = entry.name,
-                    size = entry.size,
-                    isDirectory = entry.isDirectory,
-                    lastModified = entry.time,
-                    permissions = null // ZIP doesn't store POSIX perms reliably
-                ))
-            }
-        }
-    } catch (e: Exception) {
-        // Return empty list on error
-    }
-    return entries
-}
-
-// True when destFile resolves to a path inside destDirCanon (canonicalized once by the caller).
-// Guards against zip/tar slip path traversal via ".." or absolute entry names.
-private fun isPathInside(destDirCanon: String, destFile: File): Boolean {
-    return try {
-        val canon = destFile.canonicalPath
-        canon == destDirCanon || canon.startsWith(destDirCanon + File.separator)
-    } catch (e: Exception) {
-        false
-    }
-}
-
-private fun extractZip(file: File, destDir: File, onProgress: ((String, Int, Int) -> Unit)?): Boolean {
-    try {
-        destDir.mkdirs()
-        val destDirCanon = destDir.canonicalPath
-        java.util.zip.ZipFile(file).use { zipFile ->
-            val entries = zipFile.entries().asSequence().toList()
-            var processed = 0
-            for (entry in entries) {
-                val destFile = File(destDir, entry.name)
-                if (!isPathInside(destDirCanon, destFile)) {
-                    // Entry escapes destination directory — skip (zip/tar slip)
-                    continue
-                }
-                if (entry.isDirectory) {
-                    destFile.mkdirs()
-                } else {
-                    destFile.parentFile?.mkdirs()
-                    zipFile.getInputStream(entry).use { input ->
-                        destFile.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-                }
-                processed++
-                onProgress?.invoke(entry.name, processed, entries.size)
-            }
-        }
-        return true
-    } catch (e: Exception) {
-        return false
-    }
-}
-
-private fun createZip(files: List<File>, destFile: File, onProgress: ((String, Int, Int) -> Unit)?): Boolean {
-    try {
-        destFile.parentFile?.mkdirs()
-        java.util.zip.ZipOutputStream(destFile.outputStream()).use { zipOut ->
-            var processed = 0
-            for (file in files) {
-                addToZip(zipOut, file, file.name)
-                processed++
-                onProgress?.invoke(file.name, processed, files.size)
-            }
-        }
-        return true
-    } catch (e: Exception) {
-        return false
-    }
-}
-
-private fun addToZip(zipOut: java.util.zip.ZipOutputStream, file: File, baseName: String) {
-    if (file.isDirectory) {
-        val entry = java.util.zip.ZipEntry(baseName + "/")
-        zipOut.putNextEntry(entry)
-        zipOut.closeEntry()
-        file.listFiles()?.forEach { child ->
-            addToZip(zipOut, child, baseName + "/" + child.name)
-        }
-    } else {
-        val entry = java.util.zip.ZipEntry(baseName)
-        zipOut.putNextEntry(entry)
-        file.inputStream().use { input ->
-            input.copyTo(zipOut)
-        }
-        zipOut.closeEntry()
-    }
-}
-
-// ===== TAR Implementation (Apache Commons Compress) =====
-private fun listTarContents(file: File, compressed: Boolean, useXz: Boolean = false): List<ArchiveEntry> {
-    val entries = mutableListOf<ArchiveEntry>()
-    try {
-        var inputStream: java.io.InputStream = file.inputStream()
-        if (useXz) {
-            inputStream = XZCompressorInputStream(inputStream)
-        } else if (compressed) {
-            inputStream = GzipCompressorInputStream(inputStream)
-        }
-        val tarIn = TarArchiveInputStream(inputStream)
-        var entry: TarArchiveEntry? = tarIn.getNextTarEntry()
-        while (entry != null) {
-            val isDir = entry.isDirectory
-            entries.add(ArchiveEntry(
-                name = entry.name,
-                size = if (isDir) 0 else entry.size,
-                isDirectory = isDir,
-                lastModified = entry.lastModifiedTime.toMillis(),
-                permissions = entry.mode.toString(8)
-            ))
-            if (!isDir) {
-                IOUtils.skip(tarIn, entry.size)
-            }
-            entry = tarIn.getNextTarEntry()
-        }
-        tarIn.close()
-    } catch (e: Exception) {
-        // Return empty list on error
-    }
-    return entries
-}
-
-private fun createSymlinkSafe(parentDir: File, linkFile: File, linkTarget: String) {
-    try {
-        parentDir.mkdirs()
-        val linkPath = linkFile.toPath()
-        if (Files.isSymbolicLink(linkPath) || Files.exists(linkPath, LinkOption.NOFOLLOW_LINKS)) {
-            Files.delete(linkPath)
-        }
-        Files.createSymbolicLink(linkPath, Paths.get(linkTarget))
-    } catch (_: Throwable) {
-        // Symlinks may be unsupported on older Android APIs or certain filesystems
-    }
-}
-
-private fun createHardLinkSafe(parentDir: File, linkFile: File, targetFile: File) {
-    try {
-        parentDir.mkdirs()
-        val linkPath = linkFile.toPath()
-        if (Files.isSymbolicLink(linkPath) || Files.exists(linkPath, LinkOption.NOFOLLOW_LINKS)) {
-            Files.delete(linkPath)
-        }
-        Files.createLink(linkPath, targetFile.toPath())
-    } catch (_: Throwable) {
-        // Hardlinks may be unsupported on older Android APIs or certain filesystems
-    }
-}
-
-/**
- * Extracts a tar stream directly into [destDir] entry-by-entry without buffering
- * headers in memory. Guards regular files, directories, symlinks, and hardlinks
- * against canonical path traversal outside [destDir].
- */
 internal fun extractTarStreamSafe(
     inputStream: java.io.InputStream,
     destDir: File,
     compressed: Boolean = false,
     useXz: Boolean = false,
     onProgress: ((String, Int, Int) -> Unit)? = null
-): Boolean {
-    return try {
-        if (!destDir.exists() && !destDir.mkdirs()) {
-            return false
-        }
-        val destDirCanon = destDir.canonicalPath
-        val tarStream: java.io.InputStream = when {
-            useXz -> XZCompressorInputStream(inputStream)
-            compressed -> GzipCompressorInputStream(inputStream)
-            else -> inputStream
-        }
-        var hadUnsafeEntry = false
-        TarArchiveInputStream(tarStream).use { tarIn ->
-            var entry: TarArchiveEntry? = tarIn.getNextTarEntry()
-            var processed = 0
-            while (entry != null) {
-                val entryName = entry.name
-                val normalizedName = entryName.replace('\\', '/')
-                if (entryName.contains('\u0000') || normalizedName.startsWith("/")) {
-                    hadUnsafeEntry = true
-                    entry = tarIn.getNextTarEntry()
-                    continue
-                }
-                val destFile = File(destDir, normalizedName)
-                if (!isPathInside(destDirCanon, destFile)) {
-                    // Entry escapes destination directory — reject (tar slip)
-                    hadUnsafeEntry = true
-                    entry = tarIn.getNextTarEntry()
-                    continue
-                }
-                val parentDir = destFile.parentFile ?: destDir
-                if (!isPathInside(destDirCanon, parentDir)) {
-                    hadUnsafeEntry = true
-                    entry = tarIn.getNextTarEntry()
-                    continue
-                }
+): Boolean = com.termux.app.activities.filemanager.extractTarStreamSafe(inputStream, destDir, compressed, useXz, onProgress)
 
-                when {
-                    entry.isDirectory -> {
-                        destFile.mkdirs()
-                    }
-                    entry.isSymbolicLink -> {
-                        val linkName = entry.linkName ?: ""
-                        val normalizedLink = linkName.replace('\\', '/')
-                        val isRootEntry = try { destFile.canonicalPath == destDirCanon } catch (_: Exception) { true }
-                        if (!isRootEntry &&
-                            normalizedLink.isNotEmpty() &&
-                            !linkName.contains('\u0000') &&
-                            !normalizedLink.startsWith("/") &&
-                            isPathInside(destDirCanon, File(parentDir, normalizedLink))
-                        ) {
-                            createSymlinkSafe(parentDir, destFile, normalizedLink)
-                        } else {
-                            hadUnsafeEntry = true
-                            entry = tarIn.getNextTarEntry()
-                            continue
-                        }
-                    }
-                    entry.isLink -> {
-                        val linkName = entry.linkName ?: ""
-                        val normalizedLink = linkName.replace('\\', '/')
-                        val isRootEntry = try { destFile.canonicalPath == destDirCanon } catch (_: Exception) { true }
-                        val targetFile = File(destDir, normalizedLink)
-                        if (!isRootEntry &&
-                            normalizedLink.isNotEmpty() &&
-                            !linkName.contains('\u0000') &&
-                            !normalizedLink.startsWith("/") &&
-                            isPathInside(destDirCanon, targetFile) &&
-                            targetFile.exists() &&
-                            !FileTreeRepository.isSymbolicLinkCompat(targetFile)
-                        ) {
-                            createHardLinkSafe(parentDir, destFile, targetFile)
-                        } else {
-                            hadUnsafeEntry = true
-                            entry = tarIn.getNextTarEntry()
-                            continue
-                        }
-                    }
-                    entry.isFile -> {
-                        val isRootEntry = try { destFile.canonicalPath == destDirCanon } catch (_: Exception) { true }
-                        if (isRootEntry) {
-                            entry = tarIn.getNextTarEntry()
-                            continue
-                        }
-                        parentDir.mkdirs()
-                        if (!isPathInside(destDirCanon, parentDir) || !isPathInside(destDirCanon, destFile)) {
-                            hadUnsafeEntry = true
-                            entry = tarIn.getNextTarEntry()
-                            continue
-                        }
-                        if (FileTreeRepository.isSymbolicLinkCompat(destFile)) {
-                            destFile.delete()
-                        }
-                        destFile.outputStream().use { out ->
-                            IOUtils.copy(tarIn, out)
-                        }
-                    }
-                    else -> {
-                        entry = tarIn.getNextTarEntry()
-                        continue
-                    }
-                }
-                processed++
-                onProgress?.invoke(entryName, processed, -1)
-                entry = tarIn.getNextTarEntry()
-            }
-        }
-        !hadUnsafeEntry
-    } catch (e: Exception) {
-        false
-    }
-}
-
-private fun extractTar(file: File, destDir: File, compressed: Boolean, onProgress: ((String, Int, Int) -> Unit)?, useXz: Boolean = false): Boolean {
-    return try {
-        file.inputStream().use { fileIn ->
-            extractTarStreamSafe(fileIn, destDir, compressed, useXz, onProgress)
-        }
-    } catch (e: Exception) {
-        false
-    }
-}
-
-private fun createTarGz(files: List<File>, destFile: File, onProgress: ((String, Int, Int) -> Unit)?): Boolean {
-    try {
-        destFile.parentFile?.mkdirs()
-        val tarOut = TarArchiveOutputStream(GzipCompressorOutputStream(destFile.outputStream()))
-        tarOut.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
-        var processed = 0
-        for (file in files) {
-            addToTar(tarOut, file, file.name)
-            processed++
-            onProgress?.invoke(file.name, processed, files.size)
-        }
-        tarOut.finish()
-        tarOut.close()
-        return true
-    } catch (e: Exception) {
-        return false
-    }
-}
-
-private fun createTar(files: List<File>, destFile: File, onProgress: ((String, Int, Int) -> Unit)?): Boolean {
-    try {
-        destFile.parentFile?.mkdirs()
-        val tarOut = TarArchiveOutputStream(destFile.outputStream())
-        tarOut.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
-        var processed = 0
-        for (file in files) {
-            addToTar(tarOut, file, file.name)
-            processed++
-            onProgress?.invoke(file.name, processed, files.size)
-        }
-        tarOut.finish()
-        tarOut.close()
-        return true
-    } catch (e: Exception) {
-        return false
-    }
-}
-
-private fun addToTar(tarOut: TarArchiveOutputStream, file: File, baseName: String) {
-    val entry = TarArchiveEntry(file, baseName)
-    if (file.isDirectory) {
-        entry.mode = 493 // 0o755
-    }
-    tarOut.putArchiveEntry(entry)
-    if (!file.isDirectory) {
-        file.inputStream().use { input ->
-            IOUtils.copy(input, tarOut)
-        }
-    }
-    tarOut.closeArchiveEntry()
-    if (file.isDirectory) {
-        file.listFiles()?.forEach { child ->
-            addToTar(tarOut, child, baseName + "/" + child.name)
-        }
-    }
-}
-
-// ===== DEB Implementation (Apache Commons Compress) =====
-private fun listDebContents(file: File): List<ArchiveEntry> {
-    val entries = mutableListOf<ArchiveEntry>()
-    try {
-        val arIn = ArArchiveInputStream(file.inputStream())
-        var entry: ArArchiveEntry? = arIn.getNextArEntry()
-        while (entry != null) {
-            if (entry.name == "data.tar.gz" || entry.name == "data.tar.xz" || entry.name == "data.tar") {
-                // Read the data.tar.* contents
-                val dataEntries = when {
-                    entry.name.endsWith(".gz") -> listTarContentsFromStream(arIn, true, false)
-                    entry.name.endsWith(".xz") -> listTarContentsFromStream(arIn, true, true)
-                    else -> listTarContentsFromStream(arIn, false, false)
-                }
-                entries.addAll(dataEntries)
-                break
-            }
-            // Skip other entries (debian-binary, control.tar.gz)
-            IOUtils.skip(arIn, entry.size)
-            entry = arIn.getNextArEntry()
-        }
-        arIn.close()
-    } catch (e: Exception) {
-        // Ignore
-    }
-    return entries
-}
-
-private fun listTarContentsFromStream(inputStream: java.io.InputStream, compressed: Boolean, useXz: Boolean): List<ArchiveEntry> {
-    val entries = mutableListOf<ArchiveEntry>()
-    try {
-        var tarIn: TarArchiveInputStream
-        if (useXz) {
-            tarIn = TarArchiveInputStream(XZCompressorInputStream(inputStream))
-        } else if (compressed) {
-            tarIn = TarArchiveInputStream(GzipCompressorInputStream(inputStream))
-        } else {
-            tarIn = TarArchiveInputStream(inputStream)
-        }
-        var entry: TarArchiveEntry? = tarIn.getNextTarEntry()
-        while (entry != null) {
-            val isDir = entry.isDirectory
-            entries.add(ArchiveEntry(
-                name = entry.name,
-                size = if (isDir) 0 else entry.size,
-                isDirectory = isDir,
-                lastModified = entry.lastModifiedTime.toMillis(),
-                permissions = entry.mode.toString(8)
-            ))
-            if (!isDir) {
-                IOUtils.skip(tarIn, entry.size)
-            }
-            entry = tarIn.getNextTarEntry()
-        }
-        tarIn.close()
-    } catch (e: Exception) {
-        // Ignore
-    }
-    return entries
-}
-
-private fun extractDeb(file: File, destDir: File, onProgress: ((String, Int, Int) -> Unit)?): Boolean {
-    try {
-        destDir.mkdirs()
-        val arIn = ArArchiveInputStream(file.inputStream())
-        var entry: ArArchiveEntry? = arIn.getNextArEntry()
-        while (entry != null) {
-            if (entry.name == "data.tar.gz" || entry.name == "data.tar.xz" || entry.name == "data.tar") {
-                val compressed = entry.name.endsWith(".gz")
-                val useXz = entry.name.endsWith(".xz")
-                return extractTarFromStream(arIn, destDir, compressed, useXz, onProgress)
-            }
-            IOUtils.skip(arIn, entry.size)
-            entry = arIn.getNextArEntry()
-        }
-        arIn.close()
-        return false
-    } catch (e: Exception) {
-        return false
-    }
-}
-
-private fun extractTarFromStream(inputStream: java.io.InputStream, destDir: File, compressed: Boolean, useXz: Boolean, onProgress: ((String, Int, Int) -> Unit)?): Boolean {
-    return extractTarStreamSafe(inputStream, destDir, compressed, useXz, onProgress)
-}
-
-// ===== Archive Dialog Helpers =====
 @Composable
 fun ArchiveExtractDialog(
     file: File,
@@ -3953,12 +2647,11 @@ private fun copyPath(context: Context, file: File) {
     Toast.makeText(context, "Path copied", Toast.LENGTH_SHORT).show()
 }
 
-// Open terminal in directory
+// Open a new terminal session in the given directory
 private fun openTerminalHere(context: Context, dir: File) {
     val intent = Intent(context, TermuxActivity::class.java).apply {
         action = Intent.ACTION_VIEW
-        putExtra("OPEN_FILE_PATH", dir.absolutePath)
-        putExtra("CD_TO_PATH", dir.absolutePath)
+        putExtra("NEW_SESSION_DIR", dir.absolutePath)
         addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
     }
     context.startActivity(intent)
@@ -4029,6 +2722,33 @@ internal fun installDeb(context: Context, file: File) {
     Toast.makeText(context, "Opening Termux to install DEB...", Toast.LENGTH_SHORT).show()
 }
 
+private fun decodeSampledBitmap(file: File, reqWidth: Int = 2048, reqHeight: Int = 2048): Bitmap? {
+    return try {
+        val options = BitmapFactory.Options().apply {
+            inJustDecodeBounds = true
+        }
+        BitmapFactory.decodeFile(file.absolutePath, options)
+        if (options.outWidth <= 0 || options.outHeight <= 0) return null
+        var inSampleSize = 1
+        if (options.outHeight > reqHeight || options.outWidth > reqWidth) {
+            val halfHeight = options.outHeight / 2
+            val halfWidth = options.outWidth / 2
+            while ((halfHeight / inSampleSize) >= reqHeight && (halfWidth / inSampleSize) >= reqWidth) {
+                inSampleSize *= 2
+            }
+        }
+        BitmapFactory.decodeFile(
+            file.absolutePath,
+            BitmapFactory.Options().apply {
+                this.inSampleSize = inSampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+        )
+    } catch (_: Throwable) {
+        null
+    }
+}
+
 // Set image as wallpaper/background
 internal suspend fun setWallpaperFromFile(context: Context, file: File) {
     // Resolve symlinks to get the actual file
@@ -4078,7 +2798,7 @@ internal suspend fun transferFileItemsToDir(
     withContext(Dispatchers.IO) {
         if (!destDir.exists()) destDir.mkdirs()
         for (srcFile in itemsToTransfer) {
-            val destFile = File(destDir, srcFile.name)
+            val destFile = resolveNonCollidingDestination(destDir, srcFile.name, srcFile.isDirectory)
             try {
                 if (srcFile.parentFile?.canonicalFile == destDir.canonicalFile) {
                     successCount++
@@ -4086,15 +2806,15 @@ internal suspend fun transferFileItemsToDir(
                 }
                 if (srcFile.isDirectory) {
                     if (isMove) {
-                        if (moveDirectoryRecursive(srcFile, destFile)) successCount++ else failCount++
+                        if (moveDirectoryRecursiveSafe(srcFile, destFile)) successCount++ else failCount++
                     } else {
-                        if (copyDirectoryRecursive(srcFile, destFile)) successCount++ else failCount++
+                        if (copyDirectoryRecursiveSafe(srcFile, destFile)) successCount++ else failCount++
                     }
                 } else {
                     if (isMove) {
-                        if (srcFile.renameTo(destFile) || (copyFile(srcFile, destFile) && srcFile.delete())) successCount++ else failCount++
+                        if (srcFile.renameTo(destFile) || (copyFilePreservingSymlink(srcFile, destFile) && deleteRecursivelyNoFollow(srcFile))) successCount++ else failCount++
                     } else {
-                        if (copyFile(srcFile, destFile)) successCount++ else failCount++
+                        if (copyFilePreservingSymlink(srcFile, destFile)) successCount++ else failCount++
                     }
                 }
             } catch (e: Exception) {
@@ -4106,73 +2826,6 @@ internal suspend fun transferFileItemsToDir(
         }
     }
     return Triple(successCount, failCount, lastError)
-}
-
-// Copy file helper (preserves symlinks)
-private fun copyFile(src: File, dest: File): Boolean {
-    return try {
-        dest.parentFile?.mkdirs()
-        if (Files.isSymbolicLink(src.toPath())) {
-            val target = Files.readSymbolicLink(src.toPath())
-            Files.createSymbolicLink(dest.toPath(), target)
-        } else {
-            src.copyTo(dest, true)
-        }
-        true
-    } catch (e: Exception) {
-        false
-    }
-}
-
-// Copy directory recursively (preserves symlinks, doesn't follow them)
-private fun copyDirectoryRecursive(src: File, dest: File): Boolean {
-    return try {
-        // No FOLLOW_LINKS: symlinks are visited as links, not followed, so symlink loops
-        // (e.g. ln -s ..) cannot recurse forever. Files.copy below uses NOFOLLOW_LINKS.
-        Files.walkFileTree(src.toPath(), EnumSet.noneOf(java.nio.file.FileVisitOption::class.java), Integer.MAX_VALUE, object : java.nio.file.SimpleFileVisitor<java.nio.file.Path>() {
-            override fun preVisitDirectory(dir: java.nio.file.Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
-                val relPath = src.toPath().relativize(dir)
-                val targetDir = dest.toPath().resolve(relPath)
-                if (!Files.exists(targetDir)) {
-                    Files.createDirectory(targetDir)
-                }
-                return java.nio.file.FileVisitResult.CONTINUE
-            }
-
-            override fun visitFile(file: java.nio.file.Path, attrs: java.nio.file.attribute.BasicFileAttributes): java.nio.file.FileVisitResult {
-                val relPath = src.toPath().relativize(file)
-                val targetFile = dest.toPath().resolve(relPath)
-                Files.copy(file, targetFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.COPY_ATTRIBUTES, java.nio.file.LinkOption.NOFOLLOW_LINKS)
-                return java.nio.file.FileVisitResult.CONTINUE
-            }
-
-            override fun visitFileFailed(file: java.nio.file.Path, exc: IOException): java.nio.file.FileVisitResult {
-                return java.nio.file.FileVisitResult.CONTINUE
-            }
-        })
-        true
-    } catch (e: Exception) {
-        false
-    }
-}
-
-// Move directory recursively (preserves symlinks)
-private fun moveDirectoryRecursive(src: File, dest: File): Boolean {
-    return try {
-        if (src.renameTo(dest)) {
-            true
-        } else {
-            // Fallback: copy then delete (preserves symlinks)
-            if (copyDirectoryRecursive(src, dest)) {
-                deleteRecursive(src)
-                true
-            } else {
-                false
-            }
-        }
-    } catch (e: Exception) {
-        false
-    }
 }
 
 private const val PREF_KEY_CUSTOM_SHORTCUTS = "custom_folder_shortcuts"

@@ -9,9 +9,12 @@ import android.content.Intent
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -37,6 +40,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -50,6 +54,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -85,7 +90,6 @@ import androidx.compose.material.icons.filled.ZoomOut
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
@@ -100,7 +104,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -122,8 +125,13 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -139,7 +147,20 @@ import com.betermux.compose.BeTermuxComposeTheme
 import com.betermux.features.LocalhostServerManager
 import com.betermux.theme.LocalWarpPalette
 import com.betermux.theme.WarpBackground
+import com.betermux.theme.WarpDropdownMenu
+import com.betermux.theme.WarpRadius
+import com.betermux.theme.WarpSwitch
 import com.betermux.theme.warpSurface
+import com.termux.BuildConfig
+import com.termux.app.activities.browser.ConsoleLogBuffer
+import com.termux.app.activities.browser.ConsoleLogEntry
+import com.termux.app.activities.browser.ConsoleLogSeverity
+import com.termux.app.activities.browser.MAX_CONSOLE_LOGS
+import com.termux.app.activities.browser.isAllowedExternalScheme
+import com.termux.app.activities.browser.isPrivateOrLoopbackIpv4
+import com.termux.app.activities.browser.sanitizeIntentFallbackUrl
+import com.termux.app.activities.browser.shouldAllowFileAccess
+import com.termux.app.activities.browser.shouldAttachDevToolsBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -149,6 +170,8 @@ import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.function.BiConsumer
 import java.util.function.Consumer
 
@@ -207,18 +230,18 @@ private fun formatHistoryDate(timestamp: Long): String = try {
 }
 
 internal fun isLocalDevUrl(urlStr: String?): Boolean {
-    if (urlStr.isNullOrBlank()) return true
+    if (urlStr.isNullOrBlank()) return false
     return try {
-        val rawHost = java.net.URI(urlStr).host ?: return false
+        val uri = java.net.URI(urlStr.trim())
+        val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        val rawHost = uri.host ?: return false
         val host = rawHost.removePrefix("[").removeSuffix("]").lowercase(Locale.ROOT)
         host == "localhost" ||
-            host == "127.0.0.1" ||
             host == "::1" ||
             host == "10.0.2.2" ||
-            host.endsWith(".local") ||
-            host.startsWith("192.168.") ||
-            host.startsWith("10.") ||
-            (host.startsWith("172.") && host.split(".").getOrNull(1)?.toIntOrNull() in 16..31)
+            (host.endsWith(".local") && host != ".local") ||
+            isPrivateOrLoopbackIpv4(host)
     } catch (_: Exception) {
         false
     }
@@ -429,18 +452,19 @@ fun EmbeddedDevBrowser(
     onOpenLocalhostTab: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val hostView = LocalView.current
+    val screenHeight = LocalConfiguration.current.screenHeightDp.dp
+    val sheetMaxHeight = (screenHeight * 0.65f).coerceIn(280.dp, 560.dp)
+    val settingsMaxHeight = (screenHeight * 0.8f).coerceIn(280.dp, 680.dp)
     val scope = rememberCoroutineScope()
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var urlText by remember { mutableStateOf(initialUrl) }
     var currentUrl by remember { mutableStateOf(initialUrl) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    DisposableEffect(webViewRef) {
-        val wv = webViewRef
-        onDispose {
-            if (wv != null) {
-                wv.stopLoading()
-                wv.removeAllViews()
-                wv.destroy()
-            }
+    val devToolsBridgeState = remember {
+        object {
+            var attached: Boolean = false
         }
     }
     var canGoBack by remember { mutableStateOf(false) }
@@ -501,7 +525,22 @@ fun EmbeddedDevBrowser(
     var adBlockEnabled by remember {
         mutableStateOf(browserPrefs.getBoolean(PREF_KEY_AD_BLOCK, true))
     }
+    val adBlockEnabledRef = remember { AtomicBoolean(adBlockEnabled) }
+    val blockedAdsCounter = remember { AtomicInteger(0) }
+    val blockedAdsSyncPending = remember { AtomicBoolean(false) }
     var blockedAdsCount by remember { mutableIntStateOf(0) }
+    val syncBlockedAdsRunnable = remember {
+        Runnable {
+            blockedAdsSyncPending.set(false)
+            blockedAdsCount = blockedAdsCounter.get()
+        }
+    }
+    fun recordBlockedAd() {
+        blockedAdsCounter.incrementAndGet()
+        if (blockedAdsSyncPending.compareAndSet(false, true)) {
+            mainHandler.post(syncBlockedAdsRunnable)
+        }
+    }
     var showGoogleSignInFallback by remember { mutableStateOf(false) }
 
     val liveServers = remember { mutableStateListOf<LocalhostServerManager.LocalhostServer>() }
@@ -512,10 +551,41 @@ fun EmbeddedDevBrowser(
             liveServers.addAll(detected)
         }
     }
-    LaunchedEffect(Unit) {
-        while (true) {
-            refreshLiveServers()
-            delay(2000)
+    var isHostVisible by remember(hostView) { mutableStateOf(hostView.isShown) }
+    DisposableEffect(hostView) {
+        val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
+            val shown = hostView.isShown
+            if (shown != isHostVisible) {
+                isHostVisible = shown
+            }
+        }
+        val attachListener = object : View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: View) {
+                isHostVisible = v.isShown
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                isHostVisible = false
+            }
+        }
+        hostView.viewTreeObserver.addOnGlobalLayoutListener(layoutListener)
+        hostView.addOnAttachStateChangeListener(attachListener)
+        onDispose {
+            if (hostView.viewTreeObserver.isAlive) {
+                hostView.viewTreeObserver.removeOnGlobalLayoutListener(layoutListener)
+            }
+            hostView.removeOnAttachStateChangeListener(attachListener)
+        }
+    }
+    LaunchedEffect(lifecycleOwner, isHostVisible) {
+        if (!isHostVisible) return@LaunchedEffect
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                if (hostView.isShown) {
+                    refreshLiveServers()
+                }
+                delay(2000L)
+            }
         }
     }
 
@@ -524,7 +594,23 @@ fun EmbeddedDevBrowser(
     val focusManager = LocalFocusManager.current
     var isUrlFocused by remember { mutableStateOf(false) }
 
-    val consoleLogs = remember { mutableStateListOf<ConsoleLogItem>() }
+    val consoleLogBuffer = remember { ConsoleLogBuffer(MAX_CONSOLE_LOGS) }
+    var consoleLogs by remember { mutableStateOf<List<ConsoleLogEntry>>(emptyList()) }
+
+    fun appendConsoleLog(
+        level: ConsoleLogSeverity,
+        message: String,
+        sourceId: String = "",
+        lineNumber: Int = 0,
+    ) {
+        consoleLogBuffer.add(level, message, sourceId, lineNumber)
+        consoleLogs = consoleLogBuffer.snapshot()
+    }
+
+    fun clearConsoleLogs() {
+        consoleLogBuffer.clear()
+        consoleLogs = emptyList()
+    }
 
     val fileChooserHolder = remember {
         object {
@@ -563,10 +649,6 @@ fun EmbeddedDevBrowser(
 
     fun applyPageZoom(wv: WebView?, zoom: Int) {
         wv?.settings?.textZoom = zoom
-        wv?.evaluateJavascript(
-            "if (document.documentElement) { document.documentElement.style.zoom = '${zoom}%'; }",
-            null
-        )
     }
 
     fun updateZoom(newZoom: Int) {
@@ -576,9 +658,54 @@ fun EmbeddedDevBrowser(
         applyPageZoom(webViewRef, clamped)
     }
 
+    val devToolsBridge = remember {
+        object {
+            @JavascriptInterface
+            fun onElementSelected(
+                tagName: String,
+                selector: String,
+                outerHTML: String,
+                stylesJson: String,
+            ) {
+                mainHandler.post {
+                    if (inspectMode && jsEnabled) {
+                        selectedElement = ElementInfo(tagName, selector, outerHTML.take(64_000), stylesJson)
+                    }
+                }
+            }
+        }
+    }
+
+    fun syncDevToolsBridge(wv: WebView?) {
+        if (wv == null) return
+        val shouldAttach = shouldAttachDevToolsBridge(
+            jsEnabled = jsEnabled,
+            inspectMode = inspectMode,
+            devToolsOpen = showDevToolsSheet,
+        )
+        if (shouldAttach && !devToolsBridgeState.attached) {
+            try {
+                wv.addJavascriptInterface(devToolsBridge, "DevToolsBridge")
+                devToolsBridgeState.attached = true
+            } catch (_: Exception) {}
+        } else if (!shouldAttach && devToolsBridgeState.attached) {
+            try {
+                wv.removeJavascriptInterface("DevToolsBridge")
+            } catch (_: Exception) {}
+            devToolsBridgeState.attached = false
+        }
+    }
+
     fun evaluateInspection(enabled: Boolean) {
-        webViewRef?.evaluateJavascript(INSPECTOR_JS) {
-            webViewRef?.evaluateJavascript("__setInspectMode($enabled);", null)
+        val wv = webViewRef ?: return
+        if (!jsEnabled) return
+        if (enabled) {
+            syncDevToolsBridge(wv)
+            wv.evaluateJavascript(INSPECTOR_JS) {
+                wv.evaluateJavascript("if (window.__setInspectMode) window.__setInspectMode(true);", null)
+            }
+        } else {
+            wv.evaluateJavascript("if (window.__setInspectMode) window.__setInspectMode(false);", null)
         }
     }
 
@@ -643,11 +770,26 @@ fun EmbeddedDevBrowser(
         }
     }
 
+    fun syncSecuritySettingsForUrl(wv: WebView?, url: String?) {
+        if (wv == null) return
+        val local = isLocalDevUrl(url)
+        wv.settings.allowFileAccess = shouldAllowFileAccess(url)
+        wv.settings.allowContentAccess = false
+        wv.settings.mixedContentMode = if (local) {
+            WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        } else {
+            WebSettings.MIXED_CONTENT_NEVER_ALLOW
+        }
+    }
+
     fun loadUrl(input: String) {
         val finalUrl = normalizeUrl(input)
         urlText = finalUrl
         currentUrl = finalUrl
-        webViewRef?.loadUrl(finalUrl)
+        webViewRef?.let { wv ->
+            syncSecuritySettingsForUrl(wv, finalUrl)
+            wv.loadUrl(finalUrl)
+        }
     }
 
     LaunchedEffect(initialUrl) {
@@ -655,11 +797,16 @@ fun EmbeddedDevBrowser(
         if (target != currentUrl) {
             urlText = target
             currentUrl = target
-            webViewRef?.loadUrl(target)
+            webViewRef?.let { wv ->
+                syncSecuritySettingsForUrl(wv, target)
+                wv.loadUrl(target)
+            }
         }
     }
 
-    LaunchedEffect(inspectMode) {
+    LaunchedEffect(jsEnabled, inspectMode, showDevToolsSheet) {
+        WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG || inspectMode || showDevToolsSheet)
+        syncDevToolsBridge(webViewRef)
         evaluateInspection(inspectMode)
     }
 
@@ -677,7 +824,7 @@ fun EmbeddedDevBrowser(
 
     fun handleCustomSchemeOrIntent(targetUrl: String?, fallbackLoader: (String) -> Unit): Boolean {
         if (targetUrl.isNullOrBlank()) return false
-        val lower = targetUrl.lowercase(Locale.ROOT)
+        val lower = targetUrl.trim().lowercase(Locale.ROOT)
         if (lower.startsWith("http://") || lower.startsWith("https://") ||
             lower.startsWith("about:") || lower.startsWith("data:") || lower.startsWith("blob:")
         ) {
@@ -685,11 +832,15 @@ fun EmbeddedDevBrowser(
         }
         if (lower.startsWith("intent://")) {
             try {
-                val parsed = Intent.parseUri(targetUrl, Intent.URI_INTENT_SCHEME)
-                val fallbackUrl = parsed.getStringExtra("browser_fallback_url")
+                val parsed = Intent.parseUri(targetUrl, Intent.URI_INTENT_SCHEME).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    component = null
+                    selector = null
+                }
+                val fallbackUrl = sanitizeIntentFallbackUrl(parsed.getStringExtra("browser_fallback_url"))
                 val pkg = parsed.`package`
                 val hasTarget = pkg == null || context.packageManager.resolveActivity(parsed, 0) != null
-                if (!hasTarget && !fallbackUrl.isNullOrBlank()) {
+                if (!hasTarget && fallbackUrl != null) {
                     fallbackLoader(fallbackUrl)
                     return true
                 }
@@ -698,16 +849,20 @@ fun EmbeddedDevBrowser(
                     context.startActivity(parsed)
                     return true
                 }
-                if (!fallbackUrl.isNullOrBlank()) {
+                if (fallbackUrl != null) {
                     fallbackLoader(fallbackUrl)
                     return true
                 }
             } catch (_: Exception) {}
             return true
         }
+        if (!isAllowedExternalScheme(targetUrl)) {
+            return true
+        }
         return try {
             context.startActivity(
                 Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
             )
@@ -717,7 +872,7 @@ fun EmbeddedDevBrowser(
         }
     }
 
-    fun configureSharedWebView(wv: WebView) {
+    fun configureSharedWebView(wv: WebView, targetUrl: String?) {
         try {
             val cm = CookieManager.getInstance()
             cm.setAcceptCookie(true)
@@ -730,9 +885,13 @@ fun EmbeddedDevBrowser(
             setSupportMultipleWindows(true)
             domStorageEnabled = domStorage
             databaseEnabled = true
-            allowFileAccess = true
-            allowContentAccess = true
-            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            allowFileAccess = shouldAllowFileAccess(targetUrl)
+            allowContentAccess = false
+            mixedContentMode = if (isLocalDevUrl(targetUrl)) {
+                WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            } else {
+                WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            }
             useWideViewPort = true
             loadWithOverviewMode = isDesktopMode || defaultDesktopMode
             layoutAlgorithm = WebSettings.LayoutAlgorithm.NORMAL
@@ -747,14 +906,23 @@ fun EmbeddedDevBrowser(
     }
 
     fun closeOAuthPopup() {
-        val popup = oauthPopupWebView
+        val popup = oauthPopupWebView ?: return
         oauthPopupWebView = null
-        popup?.let {
-            try {
-                it.stopLoading()
-                it.removeAllViews()
-                it.destroy()
-            } catch (_: Exception) {}
+        try {
+            (popup.parent as? ViewGroup)?.removeView(popup)
+            popup.stopLoading()
+            popup.loadUrl("about:blank")
+            popup.removeAllViews()
+            popup.destroy()
+        } catch (_: Exception) {}
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            closeOAuthPopup()
+            fileChooserHolder.callback?.onReceiveValue(null)
+            fileChooserHolder.callback = null
+            mainHandler.removeCallbacksAndMessages(null)
         }
     }
 
@@ -804,13 +972,14 @@ fun EmbeddedDevBrowser(
                     .fillMaxSize()
                     .padding(padding)
             ) {
-                // Warp Header Bar
+                // Warp Header Bar (de-crowded for 360dp phones: Back, Reload, URL pill, Inspect, Overflow)
+                val hasConsoleError = consoleLogs.any { it.level == ConsoleLogSeverity.ERROR }
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 6.dp, vertical = 4.dp)
                         .warpSurface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(WarpRadius.lg),
                             color = warpPalette.surface,
                             borderColor = warpPalette.borderSubtle,
                         )
@@ -821,11 +990,10 @@ fun EmbeddedDevBrowser(
                             .padding(horizontal = 4.dp, vertical = 3.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                    // Back, Forward, Refresh on the left side of the URL input box
                     IconButton(
                         onClick = { webViewRef?.goBack() },
                         enabled = canGoBack,
-                        modifier = Modifier.size(32.dp)
+                        modifier = Modifier.size(36.dp)
                     ) {
                         Icon(
                             Icons.AutoMirrored.Filled.ArrowBack,
@@ -836,21 +1004,8 @@ fun EmbeddedDevBrowser(
                     }
 
                     IconButton(
-                        onClick = { webViewRef?.goForward() },
-                        enabled = canGoForward,
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.ArrowForward,
-                            contentDescription = "Web Forward",
-                            modifier = Modifier.size(18.dp),
-                            tint = if (canGoForward) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.3f)
-                        )
-                    }
-
-                    IconButton(
                         onClick = { webViewRef?.reload() },
-                        modifier = Modifier.size(32.dp)
+                        modifier = Modifier.size(36.dp)
                     ) {
                         Icon(
                             Icons.Filled.Refresh,
@@ -861,9 +1016,9 @@ fun EmbeddedDevBrowser(
 
                     Spacer(modifier = Modifier.width(3.dp))
 
-                    // Modern Pill URL Input Box with security & ad-block indicators
+                    // Spacious Pill URL Input Box with security & ad-block indicators
                     Surface(
-                        shape = RoundedCornerShape(18.dp),
+                        shape = RoundedCornerShape(WarpRadius.xl),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         border = BorderStroke(
                             1.dp,
@@ -872,7 +1027,7 @@ fun EmbeddedDevBrowser(
                         ),
                         modifier = Modifier
                             .weight(1f)
-                            .height(34.dp)
+                            .height(36.dp)
                     ) {
                         Row(
                             modifier = Modifier
@@ -933,7 +1088,7 @@ fun EmbeddedDevBrowser(
                                         }
                                 )
                             }
-                            if (adBlockEnabled) {
+                            if (adBlockEnabled && !isUrlFocused) {
                                 Icon(
                                     Icons.Filled.Shield,
                                     contentDescription = "Ad blocker active ($blockedAdsCount blocked)",
@@ -957,7 +1112,7 @@ fun EmbeddedDevBrowser(
                                 Toast.LENGTH_SHORT
                             ).show()
                         },
-                        modifier = Modifier.size(32.dp)
+                        modifier = Modifier.size(36.dp)
                     ) {
                         Icon(
                             Icons.Filled.TouchApp,
@@ -967,72 +1122,37 @@ fun EmbeddedDevBrowser(
                         )
                     }
 
-                    // Desktop / Mobile Mode Toggle
-                    IconButton(
-                        onClick = {
-                            isDesktopMode = !isDesktopMode
-                            webViewRef?.let { wv ->
-                                wv.settings.apply {
-                                    userAgentString = if (isDesktopMode) desktopUserAgent else mobileUserAgent
-                                    useWideViewPort = true
-                                    loadWithOverviewMode = isDesktopMode
-                                }
-                                if (isDesktopMode) wv.setInitialScale(0)
-                                applyDesktopViewportJs(wv, isDesktopMode)
-                                wv.reload()
-                            }
-                            Toast.makeText(
-                                context,
-                                if (isDesktopMode) "Desktop mode enabled" else "Mobile mode enabled",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            Icons.Filled.Computer,
-                            contentDescription = "Desktop Mode",
-                            modifier = Modifier.size(18.dp),
-                            tint = if (isDesktopMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    // DevTools Sheet Toggle
-                    IconButton(
-                        onClick = { showDevToolsSheet = true },
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            Icons.Filled.Terminal,
-                            contentDescription = "DevTools",
-                            modifier = Modifier.size(18.dp),
-                            tint = if (consoleLogs.any { it.level == ConsoleMessage.MessageLevel.ERROR })
-                                MaterialTheme.colorScheme.error
-                            else
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    // 3-Dots Menu Button (Zoom, History, Settings, Close)
+                    // Overflow Menu (Forward, Zoom, Desktop, DevTools/Console, AdBlock, History, Settings, Close)
                     var moreMenuOpen by remember { mutableStateOf(false) }
 
                     Box {
                         IconButton(
                             onClick = { moreMenuOpen = true },
-                            modifier = Modifier.size(32.dp)
+                            modifier = Modifier.size(36.dp)
                         ) {
                             Icon(
                                 Icons.Filled.MoreVert,
                                 contentDescription = "More options",
                                 modifier = Modifier.size(18.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                tint = if (hasConsoleError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
 
-                        DropdownMenu(
+                        WarpDropdownMenu(
                             expanded = moreMenuOpen,
                             onDismissRequest = { moreMenuOpen = false }
                         ) {
+                            DropdownMenuItem(
+                                text = { Text("Forward") },
+                                enabled = canGoForward,
+                                leadingIcon = {
+                                    Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    moreMenuOpen = false
+                                    webViewRef?.goForward()
+                                }
+                            )
                             // Page Zoom Controls (- | 100% | +)
                             Row(
                                 modifier = Modifier
@@ -1044,6 +1164,7 @@ fun EmbeddedDevBrowser(
                                 Text(
                                     "Zoom",
                                     style = MaterialTheme.typography.bodyMedium,
+                                    color = warpPalette.textPrimary,
                                     modifier = Modifier.padding(end = 8.dp)
                                 )
                                 Row(
@@ -1074,7 +1195,97 @@ fun EmbeddedDevBrowser(
                                     }
                                 }
                             }
-                            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 4.dp),
+                                color = warpPalette.borderSubtle,
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Desktop Mode") },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Filled.Computer,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                        tint = if (isDesktopMode) MaterialTheme.colorScheme.primary else warpPalette.textSecondary,
+                                    )
+                                },
+                                trailingIcon = {
+                                    Text(
+                                        if (isDesktopMode) "ON" else "OFF",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isDesktopMode) MaterialTheme.colorScheme.primary else warpPalette.textMuted,
+                                    )
+                                },
+                                onClick = {
+                                    moreMenuOpen = false
+                                    isDesktopMode = !isDesktopMode
+                                    webViewRef?.let { wv ->
+                                        wv.settings.apply {
+                                            userAgentString = if (isDesktopMode) desktopUserAgent else mobileUserAgent
+                                            useWideViewPort = true
+                                            loadWithOverviewMode = isDesktopMode
+                                        }
+                                        if (isDesktopMode) wv.setInitialScale(0)
+                                        applyDesktopViewportJs(wv, isDesktopMode)
+                                        wv.reload()
+                                    }
+                                    Toast.makeText(
+                                        context,
+                                        if (isDesktopMode) "Desktop mode enabled" else "Mobile mode enabled",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (consoleLogs.isEmpty()) "DevTools & Console"
+                                        else "DevTools & Console (${consoleLogs.size})"
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Filled.Terminal,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                        tint = if (hasConsoleError) MaterialTheme.colorScheme.error else warpPalette.textSecondary,
+                                    )
+                                },
+                                onClick = {
+                                    moreMenuOpen = false
+                                    showDevToolsSheet = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Ad Blocker") },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Filled.Shield,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                        tint = if (adBlockEnabled) MaterialTheme.colorScheme.tertiary else warpPalette.textSecondary,
+                                    )
+                                },
+                                trailingIcon = {
+                                    Text(
+                                        if (adBlockEnabled) "$blockedAdsCount" else "OFF",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                        color = if (adBlockEnabled) MaterialTheme.colorScheme.tertiary else warpPalette.textMuted,
+                                    )
+                                },
+                                onClick = {
+                                    moreMenuOpen = false
+                                    val next = !adBlockEnabled
+                                    adBlockEnabled = next
+                                    adBlockEnabledRef.set(next)
+                                    browserPrefs.edit().putBoolean(PREF_KEY_AD_BLOCK, next).apply()
+                                    webViewRef?.reload()
+                                }
+                            )
+                            HorizontalDivider(
+                                modifier = Modifier.padding(vertical = 4.dp),
+                                color = warpPalette.borderSubtle,
+                            )
                             DropdownMenuItem(
                                 text = { Text("History") },
                                 leadingIcon = {
@@ -1118,7 +1329,10 @@ fun EmbeddedDevBrowser(
                                 }
                             )
                             if (onClose != null) {
-                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                    color = warpPalette.borderSubtle,
+                                )
                                 DropdownMenuItem(
                                     text = { Text("Close Tab") },
                                     leadingIcon = {
@@ -1149,18 +1363,18 @@ fun EmbeddedDevBrowser(
                     Text(
                         if (liveServers.isNotEmpty()) "Live:" else "Ports:",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (liveServers.isNotEmpty()) Color(0xFF3FB950) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (liveServers.isNotEmpty()) warpPalette.success else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = if (liveServers.isNotEmpty()) FontWeight.SemiBold else FontWeight.Normal,
                         modifier = Modifier.padding(end = 2.dp)
                     )
                     liveServers.forEach { srv ->
                         val portStr = ":${srv.port}"
                         Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = Color(0xFF142A1E),
-                            border = BorderStroke(1.dp, Color(0xFF3FB950).copy(alpha = 0.7f)),
+                            shape = RoundedCornerShape(WarpRadius.lg),
+                            color = warpPalette.success.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, warpPalette.success.copy(alpha = 0.7f)),
                             modifier = Modifier
-                                .clip(RoundedCornerShape(14.dp))
+                                .clip(RoundedCornerShape(WarpRadius.lg))
                                 .combinedClickable(
                                     onClick = {
                                         loadUrl("http://localhost:${srv.port}")
@@ -1180,7 +1394,7 @@ fun EmbeddedDevBrowser(
                                     modifier = Modifier
                                         .size(6.dp)
                                         .clip(CircleShape)
-                                        .background(Color(0xFF3FB950))
+                                        .background(warpPalette.success)
                                 )
                                 Text(
                                     portStr,
@@ -1188,7 +1402,7 @@ fun EmbeddedDevBrowser(
                                         fontFamily = FontFamily.Monospace,
                                         fontWeight = FontWeight.SemiBold
                                     ),
-                                    color = Color(0xFF3FB950)
+                                    color = warpPalette.success
                                 )
                             }
                         }
@@ -1234,7 +1448,7 @@ fun EmbeddedDevBrowser(
                     trackColor = Color.Transparent,
                 )
             } else {
-                HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+                HorizontalDivider(color = warpPalette.borderSubtle)
             }
 
             // Web View Container
@@ -1250,28 +1464,17 @@ fun EmbeddedDevBrowser(
                             setLayerType(View.LAYER_TYPE_HARDWARE, null)
                             webViewRef = this
 
-                            configureSharedWebView(this)
+                            configureSharedWebView(this, currentUrl)
+                            syncDevToolsBridge(this)
 
-                            WebView.setWebContentsDebuggingEnabled(true)
-
-                            addJavascriptInterface(object {
-                                @JavascriptInterface
-                                fun onElementSelected(
-                                    tagName: String,
-                                    selector: String,
-                                    outerHTML: String,
-                                    stylesJson: String
-                                ) {
-                                    post {
-                                        selectedElement = ElementInfo(tagName, selector, outerHTML, stylesJson)
-                                    }
-                                }
-                            }, "DevToolsBridge")
+                            WebView.setWebContentsDebuggingEnabled(
+                                BuildConfig.DEBUG || inspectMode || showDevToolsSheet
+                            )
 
                             webViewClient = object : WebViewClient() {
                                 override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                                    if (adBlockEnabled && AdBlocker.isAdUrl(request?.url)) {
-                                        blockedAdsCount++
+                                    if (adBlockEnabledRef.get() && AdBlocker.isAdUrl(request?.url)) {
+                                        recordBlockedAd()
                                         return AdBlocker.emptyResponse()
                                     }
                                     return super.shouldInterceptRequest(view, request)
@@ -1281,12 +1484,16 @@ fun EmbeddedDevBrowser(
                                     val reqUrl = request?.url?.toString()
                                     syncUserAgentForUrl(view, reqUrl)
                                     return handleCustomSchemeOrIntent(reqUrl) { fallback ->
-                                        view?.loadUrl(fallback)
+                                        view?.let {
+                                            syncSecuritySettingsForUrl(it, fallback)
+                                            it.loadUrl(fallback)
+                                        }
                                     }
                                 }
 
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                                     super.onPageStarted(view, url, favicon)
+                                    syncSecuritySettingsForUrl(view, url)
                                     syncUserAgentForUrl(view, url)
                                     showGoogleSignInFallback = false
                                     isPageLoading = true
@@ -1364,7 +1571,7 @@ fun EmbeddedDevBrowser(
                                 }
 
                                 override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                                    val failingUrl = error?.url ?: view?.url
+                                    val failingUrl = error?.url
                                     if (isLocalDevUrl(failingUrl)) {
                                         handler?.proceed()
                                     } else {
@@ -1397,16 +1604,17 @@ fun EmbeddedDevBrowser(
                                     resultMsg: Message?
                                 ): Boolean {
                                     val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                    closeOAuthPopup()
                                     val popup = WebView(ctx).apply {
                                         layoutParams = ViewGroup.LayoutParams(
                                             ViewGroup.LayoutParams.MATCH_PARENT,
                                             ViewGroup.LayoutParams.MATCH_PARENT
                                         )
-                                        configureSharedWebView(this)
+                                        configureSharedWebView(this, null)
                                         webViewClient = object : WebViewClient() {
                                             override fun shouldInterceptRequest(pv: WebView?, req: WebResourceRequest?): WebResourceResponse? {
-                                                if (adBlockEnabled && AdBlocker.isAdUrl(req?.url)) {
-                                                    blockedAdsCount++
+                                                if (adBlockEnabledRef.get() && AdBlocker.isAdUrl(req?.url)) {
+                                                    recordBlockedAd()
                                                     return AdBlocker.emptyResponse()
                                                 }
                                                 return super.shouldInterceptRequest(pv, req)
@@ -1415,11 +1623,15 @@ fun EmbeddedDevBrowser(
                                                 val reqUrl = req?.url?.toString()
                                                 syncUserAgentForUrl(pv, reqUrl)
                                                 return handleCustomSchemeOrIntent(reqUrl) { fallback ->
-                                                    pv?.loadUrl(fallback)
+                                                    pv?.let {
+                                                        syncSecuritySettingsForUrl(it, fallback)
+                                                        it.loadUrl(fallback)
+                                                    }
                                                 }
                                             }
                                             override fun onPageStarted(pv: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                                                 super.onPageStarted(pv, url, favicon)
+                                                syncSecuritySettingsForUrl(pv, url)
                                                 syncUserAgentForUrl(pv, url)
                                                 if (url != null) oauthPopupUrl = url
                                             }
@@ -1458,14 +1670,18 @@ fun EmbeddedDevBrowser(
 
                                 override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                                     if (consoleMessage != null) {
-                                        consoleLogs.add(
-                                            0,
-                                            ConsoleLogItem(
-                                                level = consoleMessage.messageLevel(),
-                                                message = consoleMessage.message(),
-                                                sourceId = consoleMessage.sourceId() ?: "",
-                                                lineNumber = consoleMessage.lineNumber()
-                                            )
+                                        val severity = when (consoleMessage.messageLevel()) {
+                                            ConsoleMessage.MessageLevel.TIP -> ConsoleLogSeverity.TIP
+                                            ConsoleMessage.MessageLevel.WARNING -> ConsoleLogSeverity.WARNING
+                                            ConsoleMessage.MessageLevel.ERROR -> ConsoleLogSeverity.ERROR
+                                            ConsoleMessage.MessageLevel.DEBUG -> ConsoleLogSeverity.DEBUG
+                                            else -> ConsoleLogSeverity.LOG
+                                        }
+                                        appendConsoleLog(
+                                            level = severity,
+                                            message = consoleMessage.message(),
+                                            sourceId = consoleMessage.sourceId() ?: "",
+                                            lineNumber = consoleMessage.lineNumber(),
                                         )
                                     }
                                     return super.onConsoleMessage(consoleMessage)
@@ -1520,6 +1736,13 @@ fun EmbeddedDevBrowser(
                     },
                     onRelease = { wv ->
                         try {
+                            if (devToolsBridgeState.attached) {
+                                wv.removeJavascriptInterface("DevToolsBridge")
+                                devToolsBridgeState.attached = false
+                            }
+                            if (webViewRef === wv) {
+                                webViewRef = null
+                            }
                             wv.stopLoading()
                             wv.loadUrl("about:blank")
                             wv.clearHistory()
@@ -1673,6 +1896,7 @@ fun EmbeddedDevBrowser(
     }
 
     // Embedded OAuth / Sign-in Popup Window Dialog
+    val sheetPalette = LocalWarpPalette.current
     oauthPopupWebView?.let { popup ->
         Dialog(
             onDismissRequest = { closeOAuthPopup() },
@@ -1683,9 +1907,9 @@ fun EmbeddedDevBrowser(
                     .fillMaxSize()
                     .padding(12.dp)
                     .warpSurface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = LocalWarpPalette.current.surfaceElevated,
-                        borderColor = LocalWarpPalette.current.borderStrong,
+                        shape = RoundedCornerShape(WarpRadius.lg),
+                        color = sheetPalette.surfaceElevated,
+                        borderColor = sheetPalette.borderStrong,
                     )
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -1698,7 +1922,7 @@ fun EmbeddedDevBrowser(
                         Icon(
                             Icons.Filled.Lock,
                             contentDescription = null,
-                            tint = Color(0xFF3FB950),
+                            tint = sheetPalette.success,
                             modifier = Modifier.size(16.dp),
                         )
                         Spacer(Modifier.width(8.dp))
@@ -1738,7 +1962,7 @@ fun EmbeddedDevBrowser(
                             modifier = Modifier.fillMaxWidth().height(2.dp),
                         )
                     } else {
-                        HorizontalDivider(color = Color.White.copy(alpha = 0.18f))
+                        HorizontalDivider(color = sheetPalette.borderSubtle)
                     }
                     AndroidView(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
@@ -1790,22 +2014,19 @@ fun EmbeddedDevBrowser(
     if (showDevToolsSheet) {
         ModalBottomSheet(
             onDismissRequest = { showDevToolsSheet = false },
-            sheetState = sheetState
+            sheetState = sheetState,
+            containerColor = sheetPalette.surfaceElevated,
+            contentColor = sheetPalette.textPrimary,
         ) {
             DevToolsContent(
                 selectedElement = selectedElement,
                 consoleLogs = consoleLogs,
-                onClearConsole = { consoleLogs.clear() },
+                maxHeight = sheetMaxHeight,
+                onClearConsole = { clearConsoleLogs() },
                 onExecuteJs = { code ->
-                    consoleLogs.add(
-                        0,
-                        ConsoleLogItem(ConsoleMessage.MessageLevel.LOG, "> $code", "REPL", 1)
-                    )
+                    appendConsoleLog(ConsoleLogSeverity.LOG, "> $code", "REPL", 1)
                     webViewRef?.evaluateJavascript(code) { res ->
-                        consoleLogs.add(
-                            0,
-                            ConsoleLogItem(ConsoleMessage.MessageLevel.DEBUG, "< $res", "REPL", 1)
-                        )
+                        appendConsoleLog(ConsoleLogSeverity.DEBUG, "< $res", "REPL", 1)
                     }
                 }
             )
@@ -1815,12 +2036,14 @@ fun EmbeddedDevBrowser(
     // Browsing History Sheet
     if (showHistorySheet) {
         ModalBottomSheet(
-            onDismissRequest = { showHistorySheet = false }
+            onDismissRequest = { showHistorySheet = false },
+            containerColor = sheetPalette.surfaceElevated,
+            contentColor = sheetPalette.textPrimary,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(460.dp)
+                    .heightIn(max = sheetMaxHeight)
                     .padding(horizontal = 16.dp, vertical = 8.dp)
             ) {
                 Row(
@@ -1849,7 +2072,9 @@ fun EmbeddedDevBrowser(
 
                 if (historyList.isEmpty()) {
                     Box(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 160.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -1860,7 +2085,9 @@ fun EmbeddedDevBrowser(
                     }
                 } else {
                     LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         items(historyList) { item ->
@@ -1927,11 +2154,14 @@ fun EmbeddedDevBrowser(
     // Browser Settings Sheet
     if (showSettingsSheet) {
         ModalBottomSheet(
-            onDismissRequest = { showSettingsSheet = false }
+            onDismissRequest = { showSettingsSheet = false },
+            containerColor = sheetPalette.surfaceElevated,
+            contentColor = sheetPalette.textPrimary,
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(max = settingsMaxHeight)
                     .padding(horizontal = 16.dp, vertical = 8.dp)
                     .verticalScroll(rememberScrollState())
             ) {
@@ -1961,7 +2191,7 @@ fun EmbeddedDevBrowser(
                         Text("Default to Desktop Mode", style = MaterialTheme.typography.bodyMedium)
                         Text("Request desktop user-agent by default", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Switch(
+                    WarpSwitch(
                         checked = defaultDesktopMode,
                         onCheckedChange = {
                             defaultDesktopMode = it
@@ -1988,10 +2218,11 @@ fun EmbeddedDevBrowser(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Switch(
+                    WarpSwitch(
                         checked = adBlockEnabled,
                         onCheckedChange = {
                             adBlockEnabled = it
+                            adBlockEnabledRef.set(it)
                             browserPrefs.edit().putBoolean(PREF_KEY_AD_BLOCK, it).apply()
                             webViewRef?.reload()
                         }
@@ -2009,13 +2240,21 @@ fun EmbeddedDevBrowser(
                         Text("JavaScript", style = MaterialTheme.typography.bodyMedium)
                         Text("Enable JavaScript execution", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Switch(
+                    WarpSwitch(
                         checked = jsEnabled,
                         onCheckedChange = {
                             jsEnabled = it
                             browserPrefs.edit().putBoolean(PREF_KEY_JS_ENABLED, it).apply()
-                            webViewRef?.settings?.javaScriptEnabled = it
-                            webViewRef?.reload()
+                            webViewRef?.let { wv ->
+                                wv.settings.javaScriptEnabled = it
+                                if (!it && devToolsBridgeState.attached) {
+                                    try {
+                                        wv.removeJavascriptInterface("DevToolsBridge")
+                                    } catch (_: Exception) {}
+                                    devToolsBridgeState.attached = false
+                                }
+                                wv.reload()
+                            }
                         }
                     )
                 }
@@ -2031,7 +2270,7 @@ fun EmbeddedDevBrowser(
                         Text("DOM Storage", style = MaterialTheme.typography.bodyMedium)
                         Text("Enable localStorage and sessionStorage", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Switch(
+                    WarpSwitch(
                         checked = domStorage,
                         onCheckedChange = {
                             domStorage = it
@@ -2137,21 +2376,27 @@ fun EmbeddedDevBrowser(
 @Composable
 private fun DevToolsContent(
     selectedElement: ElementInfo?,
-    consoleLogs: List<ConsoleLogItem>,
+    consoleLogs: List<ConsoleLogEntry>,
+    maxHeight: androidx.compose.ui.unit.Dp,
     onClearConsole: () -> Unit,
     onExecuteJs: (String) -> Unit
 ) {
     var selectedTab by remember { mutableIntStateOf(0) }
     var jsCode by remember { mutableStateOf("") }
     val context = LocalContext.current
+    val palette = LocalWarpPalette.current
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(460.dp)
+            .heightIn(min = 240.dp, max = maxHeight)
             .padding(bottom = 16.dp)
     ) {
-        PrimaryTabRow(selectedTabIndex = selectedTab) {
+        PrimaryTabRow(
+            selectedTabIndex = selectedTab,
+            containerColor = palette.surfaceElevated,
+            contentColor = MaterialTheme.colorScheme.primary,
+        ) {
             Tab(
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
@@ -2167,7 +2412,12 @@ private fun DevToolsContent(
         when (selectedTab) {
             0 -> {
                 // Console Tab
-                Column(modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -2185,26 +2435,31 @@ private fun DevToolsContent(
 
                     LazyColumn(
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(1f, fill = false)
                             .fillMaxWidth()
-                            .background(Color(0xFF0D1117), RoundedCornerShape(8.dp))
+                            .heightIn(min = 120.dp)
+                            .background(palette.background, RoundedCornerShape(WarpRadius.sm))
+                            .border(1.dp, palette.borderSubtle, RoundedCornerShape(WarpRadius.sm))
                             .padding(8.dp)
                     ) {
                         if (consoleLogs.isEmpty()) {
-                            item {
+                            item(key = "empty") {
                                 Text(
                                     "No console messages logged yet.",
                                     style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                    color = Color(0xFF8B949E)
+                                    color = palette.textMuted
                                 )
                             }
                         } else {
-                            items(consoleLogs) { log ->
+                            items(
+                                items = consoleLogs,
+                                key = { it.id },
+                            ) { log ->
                                 val textColor = when (log.level) {
-                                    ConsoleMessage.MessageLevel.ERROR -> Color(0xFFF85149)
-                                    ConsoleMessage.MessageLevel.WARNING -> Color(0xFFD29922)
-                                    ConsoleMessage.MessageLevel.DEBUG -> Color(0xFF58A6FF)
-                                    else -> Color(0xFFE6EDF3)
+                                    ConsoleLogSeverity.ERROR -> palette.error
+                                    ConsoleLogSeverity.WARNING -> palette.warning
+                                    ConsoleLogSeverity.DEBUG -> palette.info
+                                    else -> palette.textPrimary
                                 }
                                 Text(
                                     log.message,
@@ -2258,7 +2513,8 @@ private fun DevToolsContent(
                 // DOM & Element Details Tab
                 Column(
                     modifier = Modifier
-                        .fillMaxSize()
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
                         .padding(16.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
@@ -2277,9 +2533,9 @@ private fun DevToolsContent(
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = Color(0xFF0D1117),
-                            border = BorderStroke(1.dp, Color(0xFF30363D)),
+                            shape = RoundedCornerShape(WarpRadius.sm),
+                            color = palette.background,
+                            border = BorderStroke(1.dp, palette.borderSubtle),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Column(modifier = Modifier.padding(10.dp)) {
@@ -2289,7 +2545,7 @@ private fun DevToolsContent(
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 12.sp
                                     ),
-                                    color = Color(0xFFE6EDF3)
+                                    color = palette.textPrimary
                                 )
                             }
                         }

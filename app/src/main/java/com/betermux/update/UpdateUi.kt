@@ -66,8 +66,6 @@ import java.util.Locale
 /** FileProvider for downloaded update APKs (own class so it can't clash with a library's). */
 class UpdateFileProvider : FileProvider()
 
-private val UpdateGreen = Color(0xFF4CAF50)
-private val NeutralButton = Color(0xFF333333)
 private const val SLIDE_MS = 380
 
 /**
@@ -101,6 +99,7 @@ object UpdateUi {
     /** Automatic check on resume (cooldown applies); shows the pill when a newer release exists. */
     @JvmStatic
     fun onResume(activity: Activity) {
+        UpdateManager.onHostResume()
         UpdateManager.check(activity) { info ->
             if (info != null && UpdateManager.shouldNotify(activity, info)) {
                 pending.value = info
@@ -189,13 +188,14 @@ fun UpdatePill(info: UpdateInfo, visible: Boolean, onDismiss: () -> Unit, onView
                 Column {
                     Text("Update available", color = MaterialTheme.colorScheme.onSurface, fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     val size = fmtSize(info.apkSize)
+                    val checksumNote = if (info.apkSha256 == null) " · unverified" else ""
                     Text(
-                        "v${info.versionName}" + (if (size.isNotEmpty()) " · $size" else ""),
+                        "v${info.versionName}" + (if (size.isNotEmpty()) " · $size" else "") + checksumNote,
                         color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 10.5.sp, maxLines = 1,
                     )
                 }
-                PillButton("Dismiss", NeutralButton, MaterialTheme.colorScheme.onSurface, onDismiss)
-                PillButton("View", UpdateGreen, Color.White, onView)
+                PillButton("Dismiss", palette.surfaceInteractive, MaterialTheme.colorScheme.onSurface, onDismiss)
+                PillButton("View", palette.success, MaterialTheme.colorScheme.onTertiary, onView)
             }
         }
     }
@@ -216,6 +216,7 @@ private fun PillButton(label: String, bg: Color, fg: Color, onClick: () -> Unit)
 
 @Composable
 fun UpdateHighlightsDialog(info: UpdateInfo, onLater: () -> Unit, onSkip: () -> Unit, onUpdate: () -> Unit) {
+    val palette = LocalWarpPalette.current
     Dialog(onDismissRequest = onLater) {
         UpdateCardSurface {
             Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
@@ -248,6 +249,45 @@ fun UpdateHighlightsDialog(info: UpdateInfo, onLater: () -> Unit, onSkip: () -> 
                     Text(info.notes.ifBlank { "Bug fixes and improvements." }, color = MaterialTheme.colorScheme.onSurface, fontSize = 12.5.sp, lineHeight = 17.sp)
                 }
                 Spacer(Modifier.height(14.dp))
+                when {
+                    info.hasMalformedDigest -> {
+                        Text(
+                            "Warning: this release contains an invalid SHA-256 checksum and cannot be safely installed in-app.",
+                            color = palette.error,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            lineHeight = 15.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.error.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    info.apkSha256 == null -> {
+                        Text(
+                            "Warning: no SHA-256 checksum was published for this release; integrity cannot be verified before install.",
+                            color = palette.warning,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            lineHeight = 15.sp,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(palette.warning.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        )
+                        Spacer(Modifier.height(10.dp))
+                    }
+                    else -> {
+                        Text(
+                            "SHA-256 checksum will be verified before install.",
+                            color = palette.success,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                    }
+                }
                 Text(
                     "Installing closes BeTermux: running commands stop. Your files, settings and tab layout are kept.",
                     color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp, lineHeight = 15.sp,
@@ -267,8 +307,8 @@ fun UpdateHighlightsDialog(info: UpdateInfo, onLater: () -> Unit, onSkip: () -> 
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CardButton("Later", NeutralButton, MaterialTheme.colorScheme.onSurface, onLater, Modifier.weight(1f))
-                    CardButton("Update now", UpdateGreen, Color.White, onUpdate, Modifier.weight(1f))
+                    CardButton("Later", palette.surfaceInteractive, MaterialTheme.colorScheme.onSurface, onLater, Modifier.weight(1f))
+                    CardButton("Update now", palette.success, MaterialTheme.colorScheme.onTertiary, onUpdate, Modifier.weight(1f))
                 }
             }
         }
@@ -301,6 +341,7 @@ fun UpdateHost(activity: Activity) {
 
 @Composable
 private fun UpdateDownloadCard(s: DownloadState.Downloading) {
+    val palette = LocalWarpPalette.current
     Dialog(onDismissRequest = {}, properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false)) {
         UpdateCardSurface {
             Column {
@@ -310,20 +351,32 @@ private fun UpdateDownloadCard(s: DownloadState.Downloading) {
                     LinearProgressIndicator(
                         progress = { (s.bytes.toFloat() / s.total).coerceIn(0f, 1f) },
                         modifier = Modifier.fillMaxWidth().height(6.dp),
-                        color = UpdateGreen,
-                        trackColor = NeutralButton,
+                        color = palette.success,
+                        trackColor = palette.surfaceInteractive,
                     )
                 } else {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(6.dp), color = UpdateGreen, trackColor = NeutralButton)
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(6.dp),
+                        color = palette.success,
+                        trackColor = palette.surfaceInteractive,
+                    )
                 }
                 Spacer(Modifier.height(6.dp))
                 val done = fmtSize(s.bytes).ifEmpty { "0 MB" }
                 val of = if (s.total > 0) " of ${fmtSize(s.total)}" else ""
                 val speed = if (s.bytesPerSec > 0) " · ${fmtSize(s.bytesPerSec)}/s" else ""
                 Text(done + of + speed, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 11.sp)
+                if (s.info.apkSha256 == null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "No release SHA-256 checksum published (unverified download).",
+                        color = palette.warning,
+                        fontSize = 10.5.sp,
+                    )
+                }
                 Spacer(Modifier.height(12.dp))
                 Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
-                    CardButton("Cancel", NeutralButton, MaterialTheme.colorScheme.onSurface, { UpdateManager.cancelDownload() })
+                    CardButton("Cancel", palette.surfaceInteractive, MaterialTheme.colorScheme.onSurface, { UpdateManager.cancelDownload() })
                 }
             }
         }
@@ -332,14 +385,15 @@ private fun UpdateDownloadCard(s: DownloadState.Downloading) {
 
 @Composable
 private fun UpdateFailedCard(s: DownloadState.Failed, onRetry: () -> Unit, onReleasePage: () -> Unit, onClose: () -> Unit) {
+    val palette = LocalWarpPalette.current
     Dialog(onDismissRequest = onClose) {
         UpdateCardSurface {
             Column {
                 CardHeader(title = "Update to v${s.info.versionName} failed", subtitle = s.reason, tint = MaterialTheme.colorScheme.error)
                 Spacer(Modifier.height(14.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CardButton("Release page", NeutralButton, MaterialTheme.colorScheme.onSurface, onReleasePage, Modifier.weight(1f))
-                    CardButton("Retry", UpdateGreen, Color.White, onRetry, Modifier.weight(1f))
+                    CardButton("Release page", palette.surfaceInteractive, MaterialTheme.colorScheme.onSurface, onReleasePage, Modifier.weight(1f))
+                    CardButton("Retry", palette.success, MaterialTheme.colorScheme.onTertiary, onRetry, Modifier.weight(1f))
                 }
             }
         }

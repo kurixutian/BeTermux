@@ -244,6 +244,7 @@ dependencies {
 
     // Archive handling (ZIP, TAR, GZIP, XZ, DEB/ar)
     implementation "org.apache.commons:commons-compress:1.26.0"
+    implementation "commons-codec:commons-codec:1.17.1"
     implementation "org.tukaani:xz:1.9"
 
     testImplementation "junit:junit:4.13.2"

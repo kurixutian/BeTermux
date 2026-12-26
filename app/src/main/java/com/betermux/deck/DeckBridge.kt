@@ -34,12 +34,16 @@ object DeckBridge {
     private val pips = ArrayList<MiniTerminalPipView>()
     private val main = Handler(Looper.getMainLooper())
 
-    // Our activities (Settings and what it opens) living on the second screen; the deck stays
-    // hidden while there are any, so it doesn't cover them.
+    // Our activities (Settings, Files, Browser, and child screens in their task) living on the
+    // second screen; the deck stays hidden while there are any, so it doesn't cover them.
     private val secondScreenActivities: MutableSet<Activity> = Collections.newSetFromMap(WeakHashMap())
+    private val secondScreenTaskIds: MutableSet<Int> = HashSet()
+    private var pendingLaunchDisplayId: Int? = null
+    private var pendingRestoreRunnable: Runnable? = null
     private var secondScreenLaunchAt = 0L
     private var callbacksRegistered = false
     private const val SECOND_SCREEN_LAUNCH_TIMEOUT_MS = 3000L
+    private const val EXTRA_SECOND_SCREEN_LAUNCH = "com.betermux.deck.EXTRA_SECOND_SCREEN_LAUNCH"
 
     /** Set when the user closed the deck; cleared when BeTermux is started again. */
     @JvmStatic var userHidden = false
@@ -147,6 +151,11 @@ object DeckBridge {
         trackSecondScreenActivities(activity.application)
         return try {
             secondScreenLaunchAt = System.currentTimeMillis()
+            pendingLaunchDisplayId = display.displayId
+            val targetPackage = intent.component?.packageName ?: intent.`package`
+            if (targetPackage == null || targetPackage == activity.packageName) {
+                intent.putExtra(EXTRA_SECOND_SCREEN_LAUNCH, true)
+            }
             hideDeck()
             val options = ActivityOptions.makeBasic().setLaunchDisplayId(display.displayId)
             // A task can't span displays: start a separate one there.
@@ -154,35 +163,67 @@ object DeckBridge {
             activity.startActivity(intent, options.toBundle())
             Log.i(TAG, "${intent.component?.shortClassName} opened on display ${display.displayId}")
             // Launch refused without an exception: give the deck back after the timeout.
-            main.postDelayed({
+            cancelPendingRestore()
+            val restore = Runnable {
+                pendingRestoreRunnable = null
                 if (secondScreenActivities.isEmpty() && secondScreenLaunchAt != 0L) {
-                    secondScreenLaunchAt = 0L
+                    resetSecondScreenTracking()
                     activity()?.onDeckClosed()
                 }
-            }, SECOND_SCREEN_LAUNCH_TIMEOUT_MS)
+            }
+            pendingRestoreRunnable = restore
+            main.postDelayed(restore, SECOND_SCREEN_LAUNCH_TIMEOUT_MS)
             true
         } catch (e: Exception) {
             Log.w(TAG, "open on display ${display.displayId} failed: $e")
-            secondScreenLaunchAt = 0L
+            resetSecondScreenTracking()
             activity()?.onDeckClosed()
             false
         }
     }
 
+    private fun cancelPendingRestore() {
+        pendingRestoreRunnable?.let { main.removeCallbacks(it) }
+        pendingRestoreRunnable = null
+    }
+
+    private fun resetSecondScreenTracking() {
+        cancelPendingRestore()
+        secondScreenLaunchAt = 0L
+        pendingLaunchDisplayId = null
+        secondScreenTaskIds.clear()
+    }
+
     private fun trackSecondScreenActivities(app: Application) {
         if (callbacksRegistered) return
         callbacksRegistered = true
+        val ownerPackage = app.packageName
         app.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
             override fun onActivityCreated(a: Activity, savedInstanceState: Bundle?) {
-                if (a is TermuxActivity || displayIdOf(a) == Display.DEFAULT_DISPLAY) return
+                if (a is TermuxActivity) return
+                // Only track BeTermux-owned activities launched onto the secondary display.
+                if (a.packageName != ownerPackage || a.componentName?.packageName != ownerPackage) return
+                val displayId = displayIdOf(a)
+                if (displayId == Display.DEFAULT_DISPLAY || displayId == Display.INVALID_DISPLAY) return
+                val expectedDisplay = pendingLaunchDisplayId
+                val isTaggedLaunch = a.intent?.getBooleanExtra(EXTRA_SECOND_SCREEN_LAUNCH, false) == true &&
+                    (expectedDisplay == null || displayId == expectedDisplay)
+                val isTrackedTaskChild = a.taskId != -1 && a.taskId in secondScreenTaskIds
+                if (!isTaggedLaunch && !isTrackedTaskChild) return
                 secondScreenActivities.add(a)
+                if (a.taskId != -1) secondScreenTaskIds.add(a.taskId)
+                pendingLaunchDisplayId = displayId
                 secondScreenLaunchAt = 0L
+                cancelPendingRestore()
             }
 
             override fun onActivityDestroyed(a: Activity) {
                 if (!secondScreenActivities.remove(a) || a.isChangingConfigurations) return
-                // Last one gone (e.g. Settings closed with Back): put the deck back.
-                if (secondScreenActivities.isEmpty()) main.post { activity()?.onDeckClosed() }
+                // Last one gone (e.g. Settings/Files/Browser closed with Back): put the deck back.
+                if (secondScreenActivities.isEmpty()) {
+                    resetSecondScreenTracking()
+                    main.post { activity()?.onDeckClosed() }
+                }
             }
 
             override fun onActivityStarted(a: Activity) {}
@@ -194,9 +235,15 @@ object DeckBridge {
     }
 
     @Suppress("DEPRECATION")
-    private fun displayIdOf(a: Activity): Int =
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) a.display?.displayId ?: Display.DEFAULT_DISPLAY
-        else a.windowManager.defaultDisplay.displayId
+    private fun displayIdOf(a: Activity): Int = try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            a.display?.displayId ?: Display.INVALID_DISPLAY
+        } else {
+            a.windowManager?.defaultDisplay?.displayId ?: Display.INVALID_DISPLAY
+        }
+    } catch (_: Exception) {
+        Display.INVALID_DISPLAY
+    }
 
     @JvmStatic
     fun notifyChanged() {

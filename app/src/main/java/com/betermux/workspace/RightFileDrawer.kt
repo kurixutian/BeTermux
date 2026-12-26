@@ -31,25 +31,38 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.NoteAdd
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.Wallpaper
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -66,6 +79,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -93,9 +107,7 @@ import com.betermux.compose.outlinedMenuCard
 import com.betermux.theme.LocalWarpPalette
 import com.betermux.theme.rememberReduceMotion
 import com.termux.app.activities.ArchiveExtractDialog
-import com.termux.app.activities.ClipboardOperation
 import com.termux.app.activities.FileCategory
-import com.termux.app.activities.FileClipboardState
 import com.termux.app.activities.IMAGE_EXTENSIONS
 import com.termux.app.activities.PropertiesDialog
 import com.termux.app.activities.categorizeFile
@@ -142,7 +154,8 @@ fun RightFileDrawer(
     onOpenHomeRoot: (() -> Unit)? = null,
     onSetupStorageHint: (() -> Unit)? = null,
     onShowMessage: ((String) -> Unit)? = null,
-    initialShowHidden: Boolean = false
+    initialShowHidden: Boolean = false,
+    onOpenNewTerminalHere: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val palette = LocalWarpPalette.current
@@ -160,7 +173,8 @@ fun RightFileDrawer(
     var pendingRename by remember { mutableStateOf<FileTreeNode?>(null) }
     var propertiesTarget by remember { mutableStateOf<File?>(null) }
     var extractDialogFile by remember { mutableStateOf<File?>(null) }
-    var clipboardState by remember { mutableStateOf(FileClipboardState()) }
+    var actionTarget by remember { mutableStateOf<FileTreeNode?>(null) }
+    val clipboardState by FileClipboardStore.state.collectAsState()
     val trashRoot = remember(context) { File(context.cacheDir, "betermux-trash") }
     var pendingUndo by remember { mutableStateOf<SoftTrashItem?>(null) }
     val latestPendingUndo by rememberUpdatedState(pendingUndo)
@@ -197,7 +211,7 @@ fun RightFileDrawer(
                     if (failCount > 0) " ($failCount failed${lastError?.let { ": $it" } ?: ""})" else ""
             )
             if (clearClipboardOnSuccess && failCount == 0) {
-                clipboardState = FileClipboardState()
+                FileClipboardStore.clear()
             }
         }
     }
@@ -549,62 +563,9 @@ fun RightFileDrawer(
                             val targetDir = if (node.isDirectory) nodeFile else (nodeFile.parentFile ?: File(rootPath))
                             FileTreeRow(
                                 node = node,
-                                rootPath = rootPath,
-                                hasClipboardItems = clipboardState.pendingOperation != null && clipboardState.selectedItems.isNotEmpty(),
                                 onToggleDir = { expandOrRetryNode(node) },
                                 onOpenFile = { onOpenFile(nodeFile) },
-                                onOpenExternally = { onOpenExternally(nodeFile) },
-                                onCopyPath = { onCopyPath(node.path) },
-                                onOpenTerminalHere = { dirPath -> onOpenTerminalHere(dirPath) },
-                                onCreateInDir = { kind ->
-                                    pendingCreate = PendingCreateTarget(nodeFile, kind)
-                                },
-                                onShare = { shareFileEntry(context, nodeFile) },
-                                onRename = { pendingRename = node },
-                                onProperties = { propertiesTarget = nodeFile },
-                                onCdToPath = { dirPath -> onOpenTerminalHere(dirPath) },
-                                onExtractHere = {
-                                    scope.launch {
-                                        val ok = withContext(Dispatchers.IO) {
-                                            extractArchive(nodeFile, targetDir)
-                                        }
-                                        reloadNonce += 1
-                                        showMessage(if (ok) "Extracted to ${targetDir.name}" else "Extraction failed")
-                                    }
-                                },
-                                onExtractToFolder = { extractDialogFile = nodeFile },
-                                onSetAsWallpaper = {
-                                    scope.launch { setWallpaperFromFile(context, nodeFile) }
-                                },
-                                onInstallApk = { installApk(context, nodeFile) },
-                                onInstallDeb = { installDeb(context, nodeFile) },
-                                onPasteHere = {
-                                    val op = clipboardState.pendingOperation
-                                    val items = clipboardState.selectedItems
-                                    if (op != null && items.isNotEmpty()) {
-                                        transferToDir(
-                                            items = items,
-                                            destDir = targetDir,
-                                            isMove = op == ClipboardOperation.MOVE,
-                                            clearClipboardOnSuccess = true
-                                        )
-                                    }
-                                },
-                                onCopy = {
-                                    clipboardState = FileClipboardState(ClipboardOperation.COPY, listOf(nodeFile))
-                                    showMessage("Copied ${node.name} to clipboard")
-                                },
-                                onMove = {
-                                    clipboardState = FileClipboardState(ClipboardOperation.MOVE, listOf(nodeFile))
-                                    showMessage("Ready to move ${node.name}")
-                                },
-                                onCopyToDownloads = {
-                                    transferToDir(listOf(nodeFile), downloadsDir, isMove = false)
-                                },
-                                onMoveToDownloads = {
-                                    transferToDir(listOf(nodeFile), downloadsDir, isMove = true)
-                                },
-                                onDelete = { pendingDelete = node }
+                                onShowActions = { actionTarget = node }
                             )
 
                             if (node.isDirectory && node.isExpanded) {
@@ -855,6 +816,123 @@ fun RightFileDrawer(
         )
     }
 
+    // Hoisted unified action sheet (single active dialog prevents ghosting/mid-fade artifacts)
+    actionTarget?.let { node ->
+        val nodeFile = remember(node.path) { File(node.path) }
+        val targetDir = remember(node.path, node.isDirectory, rootPath) {
+            if (node.isDirectory) nodeFile else (nodeFile.parentFile ?: File(rootPath))
+        }
+        val ext = remember(node.path) { nodeFile.extension.lowercase() }
+        val isArchive = remember(node.path, node.isDirectory) { !node.isDirectory && isArchiveFile(nodeFile) }
+        val isImage = remember(ext, node.isDirectory) { !node.isDirectory && ext in IMAGE_EXTENSIONS }
+        val isApk = remember(ext, node.isDirectory) { !node.isDirectory && ext == "apk" }
+        val isDeb = remember(ext, node.isDirectory) { !node.isDirectory && ext == "deb" }
+        val category = remember(node.path, node.isDirectory) {
+            if (node.isDirectory) FileCategory.FOLDER else categorizeFile(nodeFile)
+        }
+        val openLabel = when (category) {
+            FileCategory.MARKDOWN, FileCategory.HTML, FileCategory.CODE_TEXT -> "Edit / View"
+            FileCategory.FOLDER -> "Open Folder Tab"
+            else -> "View"
+        }
+        val actions = buildList {
+            add(FileContextAction("open", openLabel, Icons.AutoMirrored.Filled.OpenInNew))
+            if (!node.isDirectory) {
+                add(FileContextAction("open_ext", "Open Externally", Icons.AutoMirrored.Filled.OpenInNew))
+            } else {
+                add(FileContextAction("new_file", "New File Here", Icons.AutoMirrored.Filled.NoteAdd))
+                add(FileContextAction("new_folder", "New Folder Here", Icons.Default.CreateNewFolder))
+            }
+            add(FileContextAction("share", "Share", Icons.Default.Share))
+            add(FileContextAction("copy_path", "Copy Path", Icons.Default.Link))
+            add(FileContextAction("rename", "Rename", Icons.Default.Edit))
+            add(FileContextAction("properties", "Properties", Icons.Default.Info))
+            add(FileContextAction("open_terminal", "Open Terminal Here", Icons.Default.Terminal, dividerBefore = true))
+            add(
+                FileContextAction(
+                    "cd_here",
+                    if (node.isDirectory) "cd to this folder" else "cd to this file path",
+                    Icons.Default.Terminal
+                )
+            )
+            if (isArchive) {
+                add(FileContextAction("extract_here", "Extract Here", Icons.Default.Unarchive))
+                add(FileContextAction("extract_to", "Extract to Folder…", Icons.Default.FolderOpen))
+            }
+            if (isImage) add(FileContextAction("wallpaper", "Set as Wallpaper", Icons.Default.Wallpaper))
+            if (isApk) add(FileContextAction("install_apk", "Install APK", Icons.Default.Android))
+            if (isDeb) add(FileContextAction("install_deb", "Install DEB (pkg)", Icons.Default.Android))
+            if (clipboardState.hasItems) {
+                add(FileContextAction("paste", "Paste Here", Icons.Default.ContentPaste, dividerBefore = true))
+            }
+            add(FileContextAction("copy", "Copy", Icons.Default.ContentCopy, dividerBefore = !clipboardState.hasItems))
+            add(FileContextAction("move", "Move", Icons.AutoMirrored.Filled.DriveFileMove))
+            add(FileContextAction("copy_downloads", "Copy to Downloads", Icons.Default.Download))
+            add(FileContextAction("move_downloads", "Move to Downloads", Icons.Default.Download))
+            add(FileContextAction("delete", "Delete", Icons.Default.Delete, dividerBefore = true, isDanger = true))
+        }
+        FileActionSheet(
+            title = node.name,
+            subtitle = if (node.isDirectory) "Folder" else node.path,
+            actions = actions,
+            onDismiss = { actionTarget = null },
+            onAction = { action ->
+                actionTarget = null
+                when (action.id) {
+                    "open" -> onOpenFile(nodeFile)
+                    "open_ext" -> onOpenExternally(nodeFile)
+                    "new_file" -> pendingCreate = PendingCreateTarget(nodeFile, CreateEntryKind.FILE)
+                    "new_folder" -> pendingCreate = PendingCreateTarget(nodeFile, CreateEntryKind.FOLDER)
+                    "share" -> shareFileEntry(context, nodeFile)
+                    "copy_path" -> onCopyPath(node.path)
+                    "rename" -> pendingRename = node
+                    "properties" -> propertiesTarget = nodeFile
+                    "open_terminal" -> {
+                        val cb = onOpenNewTerminalHere ?: onOpenTerminalHere
+                        cb(targetDir.absolutePath)
+                    }
+                    "cd_here" -> onOpenTerminalHere(targetDir.absolutePath)
+                    "extract_here" -> {
+                        scope.launch {
+                            val ok = withContext(Dispatchers.IO) {
+                                extractArchive(nodeFile, targetDir)
+                            }
+                            reloadNonce += 1
+                            showMessage(if (ok) "Extracted to ${targetDir.name}" else "Extraction failed")
+                        }
+                    }
+                    "extract_to" -> extractDialogFile = nodeFile
+                    "wallpaper" -> scope.launch { setWallpaperFromFile(context, nodeFile) }
+                    "install_apk" -> installApk(context, nodeFile)
+                    "install_deb" -> installDeb(context, nodeFile)
+                    "paste" -> {
+                        val op = clipboardState.operation
+                        val items = clipboardState.items
+                        if (op != null && items.isNotEmpty()) {
+                            transferToDir(
+                                items = items,
+                                destDir = targetDir,
+                                isMove = op == SharedClipboardOperation.MOVE,
+                                clearClipboardOnSuccess = true
+                            )
+                        }
+                    }
+                    "copy" -> {
+                        FileClipboardStore.setCopy(listOf(nodeFile))
+                        showMessage("Copied ${node.name} to clipboard")
+                    }
+                    "move" -> {
+                        FileClipboardStore.setMove(listOf(nodeFile))
+                        showMessage("Ready to move ${node.name}")
+                    }
+                    "copy_downloads" -> transferToDir(listOf(nodeFile), downloadsDir, isMove = false)
+                    "move_downloads" -> transferToDir(listOf(nodeFile), downloadsDir, isMove = true)
+                    "delete" -> pendingDelete = node
+                }
+            }
+        )
+    }
+
     propertiesTarget?.let { file ->
         PropertiesDialog(
             file = file,
@@ -976,53 +1054,16 @@ private fun DrawerToolbarChip(
 @Composable
 private fun FileTreeRow(
     node: FileTreeNode,
-    rootPath: String,
-    hasClipboardItems: Boolean,
     onToggleDir: () -> Unit,
     onOpenFile: () -> Unit,
-    onOpenExternally: () -> Unit,
-    onCopyPath: () -> Unit,
-    onOpenTerminalHere: (String) -> Unit,
-    onCreateInDir: (CreateEntryKind) -> Unit,
-    onShare: () -> Unit,
-    onRename: () -> Unit,
-    onProperties: () -> Unit,
-    onCdToPath: (String) -> Unit,
-    onExtractHere: () -> Unit,
-    onExtractToFolder: () -> Unit,
-    onSetAsWallpaper: () -> Unit,
-    onInstallApk: () -> Unit,
-    onInstallDeb: () -> Unit,
-    onPasteHere: () -> Unit,
-    onCopy: () -> Unit,
-    onMove: () -> Unit,
-    onCopyToDownloads: () -> Unit,
-    onMoveToDownloads: () -> Unit,
-    onDelete: () -> Unit
+    onShowActions: () -> Unit
 ) {
     val palette = LocalWarpPalette.current
     val accent = MaterialTheme.colorScheme.primary
     val shape = RoundedCornerShape(6.dp)
-    var menuExpanded by remember { mutableStateOf(false) }
-
     val fileObj = remember(node.path) { File(node.path) }
-    val ext = remember(node.path) { fileObj.extension.lowercase() }
-    val isArchive = remember(node.path, node.isDirectory) { !node.isDirectory && isArchiveFile(fileObj) }
-    val isImage = remember(ext, node.isDirectory) { !node.isDirectory && ext in IMAGE_EXTENSIONS }
-    val isApk = remember(ext, node.isDirectory) { !node.isDirectory && ext == "apk" }
-    val isDeb = remember(ext, node.isDirectory) { !node.isDirectory && ext == "deb" }
-    val terminalDir = remember(node.path, node.isDirectory, rootPath) {
-        if (node.isDirectory) node.path else (fileObj.parent ?: rootPath)
-    }
     val category = remember(node.path, node.isDirectory) {
         if (node.isDirectory) FileCategory.FOLDER else categorizeFile(fileObj)
-    }
-    val openLabel = remember(category) {
-        when (category) {
-            FileCategory.MARKDOWN, FileCategory.HTML, FileCategory.CODE_TEXT -> "Edit / View"
-            FileCategory.FOLDER -> "Open Folder Tab"
-            else -> "View"
-        }
     }
     val indent = (node.depth.coerceAtMost(8) * 14).dp
 
@@ -1044,7 +1085,7 @@ private fun FileTreeRow(
                 onClick = {
                     if (node.isDirectory) onToggleDir() else onOpenFile()
                 },
-                onLongClick = { menuExpanded = true }
+                onLongClick = onShowActions
             )
             .padding(start = 6.dp, end = 2.dp, top = 2.dp, bottom = 2.dp)
             .testTag("file_tree_row_${node.path}")
@@ -1060,7 +1101,7 @@ private fun FileTreeRow(
     ) {
         if (node.isDirectory) {
             Icon(
-                imageVector = if (node.isExpanded) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
+                imageVector = if (node.isExpanded) Icons.Default.ExpandMore else Icons.AutoMirrored.Filled.KeyboardArrowRight,
                 contentDescription = null,
                 tint = palette.textMuted,
                 modifier = Modifier.size(16.dp)
@@ -1129,94 +1170,19 @@ private fun FileTreeRow(
             )
         }
 
-        Box {
-            IconButton(
-                onClick = { menuExpanded = true },
-                modifier = Modifier
-                    .size(48.dp)
-                    .testTag("file_tree_menu_${node.path}")
-                    .semantics { contentDescription = "Actions for ${node.name}" }
-            ) {
-                Icon(
-                    imageVector = Icons.Default.MoreVert,
-                    contentDescription = null,
-                    tint = palette.textSecondary,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
-
-            if (menuExpanded) {
-                val menuActions = buildList<Triple<String, Boolean, () -> Unit>> {
-                    add(Triple(openLabel, false, onOpenFile))
-                    if (!node.isDirectory) {
-                        add(Triple("Open Externally", false, onOpenExternally))
-                    } else {
-                        add(Triple("New File Here", false) { onCreateInDir(CreateEntryKind.FILE) })
-                        add(Triple("New Folder Here", false) { onCreateInDir(CreateEntryKind.FOLDER) })
-                    }
-                    add(Triple("Share", false, onShare))
-                    add(Triple("Copy Path", false, onCopyPath))
-                    add(Triple("Rename", false, onRename))
-                    add(Triple("Properties", false, onProperties))
-                    add(Triple("Open Terminal Here", false) { onOpenTerminalHere(terminalDir) })
-                    add(Triple(if (node.isDirectory) "cd to this folder" else "cd to this file path", false) { onCdToPath(terminalDir) })
-                    if (isArchive) {
-                        add(Triple("Extract Here", false, onExtractHere))
-                        add(Triple("Extract to Folder…", false, onExtractToFolder))
-                    }
-                    if (isImage) add(Triple("Set as Wallpaper", false, onSetAsWallpaper))
-                    if (isApk) add(Triple("Install APK", false, onInstallApk))
-                    if (isDeb) add(Triple("Install DEB (pkg)", false, onInstallDeb))
-                    if (hasClipboardItems) add(Triple("Paste Here", false, onPasteHere))
-                    add(Triple("Copy", false, onCopy))
-                    add(Triple("Move", false, onMove))
-                    add(Triple("Copy to Downloads", false, onCopyToDownloads))
-                    add(Triple("Move to Downloads", false, onMoveToDownloads))
-                    add(Triple("Delete", true, onDelete))
-                }
-                AlertDialog(
-                    onDismissRequest = { menuExpanded = false },
-                    title = {
-                        Text(
-                            text = node.name,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    },
-                    text = {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .verticalScroll(rememberScrollState())
-                        ) {
-                            menuActions.forEach { (label, isDanger, action) ->
-                                if (label == "Open Terminal Here" || label == "Paste Here" || label == "Delete") {
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(vertical = 4.dp),
-                                        color = palette.borderSubtle
-                                    )
-                                }
-                                Text(
-                                    text = label,
-                                    color = if (isDanger) palette.error else palette.textPrimary,
-                                    fontSize = 14.sp,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            menuExpanded = false
-                                            action()
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 10.dp)
-                                )
-                            }
-                        }
-                    },
-                    confirmButton = {
-                        TextButton(onClick = { menuExpanded = false }) { Text("Cancel") }
-                    }
-                )
-            }
+        IconButton(
+            onClick = onShowActions,
+            modifier = Modifier
+                .size(48.dp)
+                .testTag("file_tree_menu_${node.path}")
+                .semantics { contentDescription = "Actions for ${node.name}" }
+        ) {
+            Icon(
+                imageVector = Icons.Default.MoreVert,
+                contentDescription = null,
+                tint = palette.textSecondary,
+                modifier = Modifier.size(16.dp)
+            )
         }
     }
 }

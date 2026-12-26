@@ -131,7 +131,7 @@ class DualSidebarUiTest {
         }
 
         // WORKSPACES section + Add Project button
-        composeRule.onNodeWithText("WORKSPACES", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("WORKSPACES (", substring = true).assertIsDisplayed()
         composeRule.onNodeWithTag("drawer_add_workspace").assertIsDisplayed()
 
         // Honest sleep badges: zzz ONLY on SLEEPING, honest labels for SUSPENDING / RESUMING / ERROR
@@ -156,12 +156,14 @@ class DualSidebarUiTest {
         composeRule.onNodeWithTag("remove_workspace_confirm").performClick()
         assertEquals(listOf("ws-sleep" to false), removedCalls)
 
-        // Add Project flow
+        // Add Project flow (use an existing directory so rootPath validation passes)
+        val mobileDir = java.io.File(context.cacheDir, "projects/mobile").apply { mkdirs() }
         composeRule.onNodeWithTag("drawer_add_workspace").performClick()
         composeRule.onNodeWithTag("add_workspace_name_input").performTextInput("Mobile")
-        composeRule.onNodeWithTag("add_workspace_path_input").performTextInput("/home/projects/mobile")
+        composeRule.onNodeWithTag("add_workspace_path_input").performTextInput(mobileDir.absolutePath)
         composeRule.onNodeWithTag("add_workspace_confirm").performClick()
-        assertEquals(listOf("Mobile" to "/home/projects/mobile"), addedWorkspaces)
+        composeRule.waitUntil(timeoutMillis = 3000) { addedWorkspaces.isNotEmpty() }
+        assertEquals(listOf("Mobile" to mobileDir.absolutePath), addedWorkspaces)
     }
 
     @Test
@@ -400,7 +402,8 @@ class DualSidebarUiTest {
         }
 
         assertEquals(0, composeRule.onAllNodesWithText("zzz").fetchSemanticsNodes().size)
-        composeRule.onNodeWithTag("workspace_overflow_default").assertDoesNotExist()
+        // Home workspace keeps its overflow menu when sessionCount > 0 so users can manage sessions or rename.
+        composeRule.onNodeWithTag("workspace_overflow_default").assertIsDisplayed()
 
         composeRule.onNodeWithTag("workspace_overflow_ws-proj").performClick()
         assertEquals(0, composeRule.onAllNodesWithText("Sleep").fetchSemanticsNodes().size)
@@ -410,6 +413,12 @@ class DualSidebarUiTest {
         composeRule.onNodeWithTag("remove_workspace_terminate_checkbox").performClick()
         composeRule.onNodeWithTag("remove_workspace_confirm").performClick()
         assertEquals(listOf("ws-proj" to true), removedCalls)
+
+        composeRule.onNodeWithTag("workspace_overflow_default").performClick()
+        assertEquals(0, composeRule.onAllNodesWithText("Sleep").fetchSemanticsNodes().size)
+        assertEquals(0, composeRule.onAllNodesWithText("Wake").fetchSemanticsNodes().size)
+        composeRule.onNodeWithText("Kill All Terminals (1)").assertIsDisplayed()
+        composeRule.onNodeWithText("Rename").assertIsDisplayed()
     }
 
     @Test
