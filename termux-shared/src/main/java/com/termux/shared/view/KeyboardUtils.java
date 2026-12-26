@@ -74,13 +74,34 @@ public class KeyboardUtils {
         }
         InputMethodManager inputMethodManager = (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
         if (inputMethodManager != null) {
-            if (!inputMethodManager.showSoftInput(view, 0)) {
-                if (!inputMethodManager.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)) {
-                    // Multi-window: first attempts can fail before window focus propagates; retry once
-                    view.postDelayed(() -> {
-                        if (view.hasFocus()) inputMethodManager.showSoftInput(view, 0);
-                    }, 300);
+            boolean shown = inputMethodManager.showSoftInput(view, 0);
+            if (!shown) {
+                shown = inputMethodManager.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT);
+            }
+            if (context instanceof Activity && ((Activity) context).getWindow() != null) {
+                androidx.core.view.WindowInsetsControllerCompat controller =
+                    androidx.core.view.WindowCompat.getInsetsController(((Activity) context).getWindow(), view);
+                if (controller != null) {
+                    controller.show(androidx.core.view.WindowInsetsCompat.Type.ime());
                 }
+            }
+            if (!shown) {
+                // Multi-window / floating: first attempts can fail before window focus propagates; retry once
+                view.postDelayed(() -> {
+                    if (!view.hasFocus()) {
+                        view.requestFocusFromTouch();
+                        view.requestFocus();
+                    }
+                    inputMethodManager.restartInput(view);
+                    inputMethodManager.showSoftInput(view, 0);
+                    if (context instanceof Activity && ((Activity) context).getWindow() != null) {
+                        androidx.core.view.WindowInsetsControllerCompat controller =
+                            androidx.core.view.WindowCompat.getInsetsController(((Activity) context).getWindow(), view);
+                        if (controller != null) {
+                            controller.show(androidx.core.view.WindowInsetsCompat.Type.ime());
+                        }
+                    }
+                }, 200);
             }
         }
     }

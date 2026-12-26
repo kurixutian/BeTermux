@@ -112,11 +112,8 @@ class TermuxToolbarUiTest {
 
         val expectedMoreItems = listOf(
             "Quick Commands" to "quick_commands",
-            "Localhost Servers" to "localhost",
-            "New Dev Browser Tab" to "browser",
             "Package Manager" to "packages",
             "Clear Terminal" to "clear",
-            "Upload / Paste Image" to "upload",
             "Speech to Text" to "speech",
             "Toggle Autocorrect" to "autocorrect",
             "Tips & Shortcuts" to "tips",

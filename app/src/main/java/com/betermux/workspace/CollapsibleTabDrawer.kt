@@ -35,18 +35,25 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
+import com.termux.shared.termux.TermuxConstants
+import java.io.File
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -98,7 +105,9 @@ data class WorkspaceDrawerItem(
     val sessionCount: Int,
     val sleepState: WorkspaceSleepState,
     val isActive: Boolean,
-    val isDefault: Boolean
+    val isDefault: Boolean,
+    val progress: ProjectProgress = ProjectProgress.NONE,
+    val isFavorite: Boolean = false
 )
 
 /**
@@ -119,6 +128,7 @@ fun CollapsibleTabDrawer(
     onOpenLocalhost: () -> Unit,
     onOpenQuickCommands: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenAntigravityQuota: () -> Unit = {},
     modifier: Modifier = Modifier,
     workspaces: List<WorkspaceDrawerItem> = emptyList(),
     hibernationEnabled: Boolean = false,
@@ -126,7 +136,10 @@ fun CollapsibleTabDrawer(
     onSelectWorkspace: (String) -> Unit = {},
     onAddWorkspace: (String, String) -> Unit = { _, _ -> },
     onToggleSleepWorkspace: (String) -> Unit = {},
-    onRemoveWorkspace: (String, Boolean) -> Unit = { _, _ -> }
+    onKillWorkspaceSessions: (String) -> Unit = {},
+    onRemoveWorkspace: (String, Boolean) -> Unit = { _, _ -> },
+    onSetWorkspaceProgress: (String, ProjectProgress) -> Unit = { _, _ -> },
+    onToggleWorkspaceFavorite: (String) -> Unit = {}
 ) {
     BackHandler(enabled = visible) {
         onDismiss()
@@ -301,17 +314,78 @@ fun CollapsibleTabDrawer(
                             }
                         }
 
-                        items(workspaces, key = { ws -> "ws_${ws.id}" }) { ws ->
-                            WorkspaceRow(
-                                item = ws,
-                                hibernationEnabled = hibernationEnabled,
-                                onSelect = {
-                                    onSelectWorkspace(ws.id)
-                                    onDismiss()
-                                },
-                                onToggleSleep = { onToggleSleepWorkspace(ws.id) },
-                                onRequestRemove = { workspacePendingRemove = ws }
-                            )
+                        val homeWs = workspaces.firstOrNull { it.isDefault }
+                        val projectWorkspaces = workspaces.filter { !it.isDefault }
+                        if (homeWs != null) {
+                            item(key = "ws_${homeWs.id}") {
+                                WorkspaceRow(
+                                    item = homeWs,
+                                    hibernationEnabled = hibernationEnabled,
+                                    onSelect = {
+                                        onSelectWorkspace(homeWs.id)
+                                        onDismiss()
+                                    },
+                                    onToggleSleep = { onToggleSleepWorkspace(homeWs.id) },
+                                    onKillSessions = { onKillWorkspaceSessions(homeWs.id) },
+                                    onRequestRemove = { workspacePendingRemove = homeWs },
+                                    onSetProgress = { p -> onSetWorkspaceProgress(homeWs.id, p) },
+                                    onToggleFavorite = { onToggleWorkspaceFavorite(homeWs.id) }
+                                )
+                            }
+                            if (projectWorkspaces.isNotEmpty()) {
+                                item(key = "ws_home_divider") {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(vertical = 4.dp),
+                                        thickness = 1.dp,
+                                        color = palette.borderSubtle
+                                    )
+                                }
+                            }
+                        }
+
+                        val favorites = projectWorkspaces.filter { it.isFavorite }
+                        val nonFavorites = projectWorkspaces.filter { !it.isFavorite }
+                        val progressSections = buildList {
+                            if (favorites.isNotEmpty()) add("FAVORITES" to favorites)
+                            ProjectProgress.entries.forEach { prog ->
+                                val matching = nonFavorites.filter { it.progress == prog }
+                                if (matching.isNotEmpty()) {
+                                    val header = when (prog) {
+                                        ProjectProgress.IN_PROGRESS -> "WORK IN PROGRESS"
+                                        ProjectProgress.PAUSED -> "STOPPED TEMPORARILY"
+                                        ProjectProgress.COMPLETED -> "COMPLETED"
+                                        ProjectProgress.NONE -> "PROJECTS"
+                                    }
+                                    add(header to matching)
+                                }
+                            }
+                        }
+
+                        progressSections.forEach { (sectionTitle, sectionItems) ->
+                            item(key = "ws_sec_$sectionTitle") {
+                                Text(
+                                    text = sectionTitle,
+                                    color = palette.textMuted,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(start = 4.dp, top = 2.dp, bottom = 1.dp)
+                                )
+                            }
+                            items(sectionItems, key = { ws -> "ws_${ws.id}" }) { ws ->
+                                WorkspaceRow(
+                                    item = ws,
+                                    hibernationEnabled = hibernationEnabled,
+                                    onSelect = {
+                                        onSelectWorkspace(ws.id)
+                                        onDismiss()
+                                    },
+                                    onToggleSleep = { onToggleSleepWorkspace(ws.id) },
+                                    onKillSessions = { onKillWorkspaceSessions(ws.id) },
+                                    onRequestRemove = { workspacePendingRemove = ws },
+                                    onSetProgress = { p -> onSetWorkspaceProgress(ws.id, p) },
+                                    onToggleFavorite = { onToggleWorkspaceFavorite(ws.id) }
+                                )
+                            }
                         }
 
                         item(key = "sec_workspaces_spacer") {
@@ -413,6 +487,13 @@ fun CollapsibleTabDrawer(
                             onClick = { onDismiss(); onOpenQuickCommands() }
                         )
                     }
+                    item(key = "tool_agy_quota") {
+                        DrawerToolRow(
+                            icon = Icons.Default.AutoAwesome,
+                            label = "Antigravity Quota",
+                            onClick = { onDismiss(); onOpenAntigravityQuota() }
+                        )
+                    }
                 }
 
                 HorizontalDivider(thickness = 1.dp, color = palette.borderSubtle)
@@ -464,7 +545,10 @@ private fun WorkspaceRow(
     hibernationEnabled: Boolean,
     onSelect: () -> Unit,
     onToggleSleep: () -> Unit,
-    onRequestRemove: () -> Unit
+    onKillSessions: () -> Unit,
+    onRequestRemove: () -> Unit,
+    onSetProgress: (ProjectProgress) -> Unit = {},
+    onToggleFavorite: () -> Unit = {}
 ) {
     val palette = LocalWarpPalette.current
     val accent = MaterialTheme.colorScheme.primary
@@ -498,7 +582,7 @@ private fun WorkspaceRow(
         }
     }
 
-    val showOverflowMenu = hibernationEnabled || !item.isDefault
+    val showOverflowMenu = hibernationEnabled || !item.isDefault || item.sessionCount > 0
     val stateLabel = sleepBadgeText ?: "Awake"
 
     Row(
@@ -539,6 +623,31 @@ private fun WorkspaceRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
+                if (item.isFavorite) {
+                    Icon(
+                        imageVector = Icons.Default.Star,
+                        contentDescription = "Favorite",
+                        tint = palette.warning,
+                        modifier = Modifier
+                            .size(13.dp)
+                            .testTag("workspace_favorite_${item.id}")
+                    )
+                }
+                val progressColor = when (item.progress) {
+                    ProjectProgress.COMPLETED -> palette.success
+                    ProjectProgress.IN_PROGRESS -> palette.warning
+                    ProjectProgress.PAUSED -> palette.error
+                    ProjectProgress.NONE -> null
+                }
+                if (progressColor != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(progressColor)
+                            .testTag("workspace_progress_${item.id}")
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
@@ -636,10 +745,60 @@ private fun WorkspaceRow(
                             }
                         )
                     }
-                    if (!item.isDefault) {
+                    if (item.sessionCount > 0) {
                         if (hibernationEnabled) {
                             MenuItemDivider()
                         }
+                        DropdownMenuItem(
+                            text = { Text("Kill All Terminals (${item.sessionCount})", color = palette.error) },
+                            onClick = {
+                                menuExpanded = false
+                                onKillSessions()
+                            }
+                        )
+                    }
+                    if (!item.isDefault) {
+                        if (hibernationEnabled || item.sessionCount > 0) {
+                            MenuItemDivider()
+                        }
+                        DropdownMenuItem(
+                            text = { Text(if (item.isFavorite) "Unfavorite" else "Favorite") },
+                            onClick = {
+                                menuExpanded = false
+                                onToggleFavorite()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Progress: Work in Progress", color = palette.warning) },
+                            onClick = {
+                                menuExpanded = false
+                                onSetProgress(ProjectProgress.IN_PROGRESS)
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Progress: Stopped Temporarily", color = palette.error) },
+                            onClick = {
+                                menuExpanded = false
+                                onSetProgress(ProjectProgress.PAUSED)
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Progress: Completed", color = palette.success) },
+                            onClick = {
+                                menuExpanded = false
+                                onSetProgress(ProjectProgress.COMPLETED)
+                            }
+                        )
+                        if (item.progress != ProjectProgress.NONE) {
+                            DropdownMenuItem(
+                                text = { Text("Clear Progress") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onSetProgress(ProjectProgress.NONE)
+                                }
+                            )
+                        }
+                        MenuItemDivider()
                         DropdownMenuItem(
                             text = { Text("Remove", color = palette.error) },
                             onClick = {
@@ -782,6 +941,7 @@ private fun AddProjectWorkspaceDialog(
     var name by remember { mutableStateOf("") }
     var rootPath by remember { mutableStateOf("") }
     var validationError by remember { mutableStateOf<String?>(null) }
+    var showFolderPicker by remember { mutableStateOf(false) }
 
     WarpModalCard(
         title = "Add Project Workspace",
@@ -834,6 +994,47 @@ private fun AddProjectWorkspaceDialog(
                 isError = validationError != null,
                 monospace = true
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Start
+            ) {
+                TextButton(
+                    onClick = { showFolderPicker = true },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.FolderOpen,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Select Folder", fontSize = 12.sp)
+                }
+            }
+            if (showFolderPicker) {
+                val initialDir = remember(rootPath) {
+                    val trimmed = rootPath.trim()
+                    val candidate = if (trimmed.isNotEmpty()) File(trimmed) else null
+                    val projectsDir = File(TermuxConstants.TERMUX_HOME_DIR_PATH, "projects")
+                    when {
+                        candidate != null && candidate.isDirectory -> candidate
+                        projectsDir.isDirectory -> projectsDir
+                        else -> File(TermuxConstants.TERMUX_HOME_DIR_PATH)
+                    }
+                }
+                FolderPickerDialog(
+                    initialDir = initialDir,
+                    onDismiss = { showFolderPicker = false },
+                    onSelect = { selected ->
+                        rootPath = selected.absolutePath
+                        if (name.isBlank()) {
+                            name = selected.name
+                        }
+                        if (validationError != null) validationError = null
+                        showFolderPicker = false
+                    }
+                )
+            }
             if (validationError != null) {
                 Text(
                     text = validationError.orEmpty(),
@@ -1012,5 +1213,110 @@ private fun DrawerToolRow(
     ) {
         Icon(imageVector = icon, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.size(16.dp))
         Text(text = label, color = palette.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun FolderPickerDialog(
+    initialDir: File,
+    onDismiss: () -> Unit,
+    onSelect: (File) -> Unit
+) {
+    val palette = LocalWarpPalette.current
+    var currentDir by remember { mutableStateOf(initialDir) }
+    val subdirs = remember(currentDir) {
+        currentDir.listFiles()
+            ?.filter { it.isDirectory && !it.name.startsWith(".") }
+            ?.sortedBy { it.name.lowercase() }
+            ?: emptyList()
+    }
+    val parent = currentDir.parentFile?.takeIf { it.exists() && it.canRead() }
+
+    WarpModalCard(
+        title = "Select Project Folder",
+        onDismiss = onDismiss,
+        confirmButton = {
+            TextButton(onClick = { onSelect(currentDir) }) {
+                Text("Select This Folder")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                IconButton(
+                    onClick = { parent?.let { currentDir = it } },
+                    enabled = parent != null,
+                    modifier = Modifier.size(32.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.ArrowUpward,
+                        contentDescription = "Up folder",
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Text(
+                    text = currentDir.absolutePath,
+                    color = palette.textSecondary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 120.dp, max = 260.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                if (subdirs.isEmpty()) {
+                    item(key = "empty") {
+                        Text(
+                            text = "No subfolders here",
+                            color = palette.textMuted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(vertical = 12.dp, horizontal = 8.dp)
+                        )
+                    }
+                } else {
+                    items(subdirs, key = { it.absolutePath }) { dir ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(palette.surface)
+                                .clickable { currentDir = dir }
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Folder,
+                                contentDescription = null,
+                                tint = palette.textSecondary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = dir.name,
+                                color = palette.textPrimary,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }

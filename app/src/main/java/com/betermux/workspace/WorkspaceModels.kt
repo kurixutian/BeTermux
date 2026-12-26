@@ -1,7 +1,14 @@
 package com.betermux.workspace
 
 const val DEFAULT_WORKSPACE_ID = "default"
-const val DEFAULT_WORKSPACE_NAME = "Default"
+const val DEFAULT_WORKSPACE_NAME = "Home"
+
+enum class ProjectProgress(val label: String, val sortRank: Int) {
+    IN_PROGRESS("Work in Progress", 0),
+    PAUSED("Stopped Temporarily", 1),
+    COMPLETED("Completed", 2),
+    NONE("No Status", 3)
+}
 
 /**
  * Runtime-only hibernation lifecycle state for a workspace.
@@ -23,7 +30,10 @@ data class ProjectWorkspace(
     val name: String,
     val rootPath: String,
     val sortOrder: Int,
-    val sessionHandles: List<String> = emptyList()
+    val sessionHandles: List<String> = emptyList(),
+    val lastUsedAt: Long = 0L,
+    val progress: ProjectProgress = ProjectProgress.NONE,
+    val isFavorite: Boolean = false
 )
 
 /**

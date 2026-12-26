@@ -62,7 +62,7 @@ object WorkspaceManager {
 
         val persisted = WorkspaceStore.load(resolvedContext)
         val normalizedWorkspaces = ensureDefaultWorkspace(persisted.workspaces, resolvedRoot)
-            .sortedWith(compareBy<ProjectWorkspace> { it.sortOrder }.thenBy { it.id != DEFAULT_WORKSPACE_ID })
+            .sortedWith(WORKSPACE_COMPARATOR)
 
         val activeId = persisted.activeWorkspaceId
             ?.takeIf { id -> normalizedWorkspaces.any { it.id == id } }
@@ -92,12 +92,45 @@ object WorkspaceManager {
                 name = resolvedName,
                 rootPath = trimmedRoot,
                 sortOrder = nextSortOrder,
-                sessionHandles = emptyList()
+                sessionHandles = emptyList(),
+                lastUsedAt = nextLastUsedAt(current.workspaces)
             )
             val updatedWorkspaces = current.workspaces + created
             val updatedSleepStates = current.sleepStates + (created.id to WorkspaceSleepState.AWAKE)
             commitStateLocked(updatedWorkspaces, current.activeWorkspaceId, updatedSleepStates)
             return created
+        }
+    }
+
+    @JvmStatic
+    fun setWorkspaceProgress(workspaceId: String, progress: ProjectProgress) {
+        synchronized(lock) {
+            if (workspaceId == DEFAULT_WORKSPACE_ID) return
+            val current = _state.value
+            var changed = false
+            val updated = current.workspaces.map { ws ->
+                if (ws.id == workspaceId && ws.progress != progress) {
+                    changed = true
+                    ws.copy(progress = progress)
+                } else ws
+            }
+            if (changed) commitStateLocked(updated, current.activeWorkspaceId, current.sleepStates)
+        }
+    }
+
+    @JvmStatic
+    fun toggleWorkspaceFavorite(workspaceId: String) {
+        synchronized(lock) {
+            if (workspaceId == DEFAULT_WORKSPACE_ID) return
+            val current = _state.value
+            var changed = false
+            val updated = current.workspaces.map { ws ->
+                if (ws.id == workspaceId) {
+                    changed = true
+                    ws.copy(isFavorite = !ws.isFavorite)
+                } else ws
+            }
+            if (changed) commitStateLocked(updated, current.activeWorkspaceId, current.sleepStates)
         }
     }
 
@@ -184,11 +217,18 @@ object WorkspaceManager {
         synchronized(lock) {
             val current = _state.value
             if (current.workspaces.none { it.id == workspaceId }) return false
-            if (current.activeWorkspaceId != workspaceId) {
-                commitStateLocked(current.workspaces, workspaceId, current.sleepStates)
+            val stamp = nextLastUsedAt(current.workspaces)
+            val updated = current.workspaces.map { ws ->
+                if (ws.id == workspaceId) ws.copy(lastUsedAt = stamp) else ws
             }
+            commitStateLocked(updated, workspaceId, current.sleepStates)
             return true
         }
+    }
+
+    private fun nextLastUsedAt(workspaces: List<ProjectWorkspace>): Long {
+        val maxExisting = workspaces.maxOfOrNull { it.lastUsedAt } ?: 0L
+        return maxOf(System.currentTimeMillis(), maxExisting + 1L)
     }
 
     @JvmStatic
@@ -343,14 +383,18 @@ object WorkspaceManager {
         }
     }
 
+    private val WORKSPACE_COMPARATOR = compareBy<ProjectWorkspace> { it.id != DEFAULT_WORKSPACE_ID }
+        .thenByDescending { it.isFavorite }
+        .thenBy { it.progress.sortRank }
+        .thenByDescending { it.lastUsedAt }
+        .thenBy { it.sortOrder }
+
     private fun commitStateLocked(
         workspaces: List<ProjectWorkspace>,
         activeWorkspaceId: String,
         sleepStates: Map<String, WorkspaceSleepState>
     ) {
-        val sorted = workspaces.sortedWith(
-            compareBy<ProjectWorkspace> { it.sortOrder }.thenBy { it.id != DEFAULT_WORKSPACE_ID }
-        )
+        val sorted = workspaces.sortedWith(WORKSPACE_COMPARATOR)
         val resolvedActiveId = activeWorkspaceId
             .takeIf { id -> sorted.any { it.id == id } }
             ?: DEFAULT_WORKSPACE_ID

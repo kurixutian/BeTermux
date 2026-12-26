@@ -20,10 +20,12 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.io.ByteArrayInputStream
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -41,6 +43,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -73,6 +76,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.TouchApp
@@ -160,6 +164,40 @@ private const val PREF_KEY_DESKTOP_DEFAULT = "desktop_default"
 private const val PREF_KEY_JS_ENABLED = "js_enabled"
 private const val PREF_KEY_DOM_STORAGE = "dom_storage"
 private const val PREF_KEY_PAGE_ZOOM = "page_zoom"
+private const val PREF_KEY_AD_BLOCK = "ad_block_enabled"
+
+private object AdBlocker {
+    private val BLOCKED_HOSTS = hashSetOf(
+        "doubleclick.net", "adservice.google.com", "googlesyndication.com",
+        "googleadservices.com", "pagead2.googlesyndication.com", "google-analytics.com",
+        "googletagmanager.com", "googletagservices.com", "adnxs.com", "ads.pubmatic.com",
+        "taboola.com", "outbrain.com", "criteo.com", "amazon-adsystem.com",
+        "scorecardresearch.com", "moatads.com", "quantserve.com", "chartbeat.com",
+        "hotjar.com", "segment.io", "mixpanel.com", "appsflyer.com", "adjust.com",
+        "branch.io", "unityads.unity3d.com", "applovin.com", "vungle.com",
+        "inmobi.com", "mopub.com", "advertising.com", "bidswitch.net", "casalemedia.com",
+        "openx.net", "rubiconproject.com", "yieldmo.com", "zemanta.com", "mgid.com",
+        "revcontent.com", "adroll.com", "adsrvr.org", "pubmatic.com", "mediavine.com",
+        "adthrive.com", "buysellads.com", "carbonads.com", "propellerads.com",
+        "popads.net", "popcash.net", "adsterra.com", "exoclick.com", "trafficjunky.net"
+    )
+
+    fun isAdUrl(url: Uri?): Boolean {
+        val host = url?.host?.lowercase(Locale.ROOT) ?: return false
+        if (host == "localhost" || host == "127.0.0.1" || host == "::1") return false
+        var current = host
+        while (current.isNotEmpty()) {
+            if (BLOCKED_HOSTS.contains(current)) return true
+            val dot = current.indexOf('.')
+            if (dot < 0) break
+            current = current.substring(dot + 1)
+        }
+        return false
+    }
+
+    fun emptyResponse(): WebResourceResponse =
+        WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+}
 
 private val historyDateFormat by lazy { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
 private fun formatHistoryDate(timestamp: Long): String = try {
@@ -302,24 +340,39 @@ private const val INSPECTOR_JS = """
 
     var overlay = document.createElement('div');
     overlay.id = '__betermux_inspect_overlay';
-    overlay.style.position = 'fixed';
+    overlay.style.position = 'absolute';
+    overlay.style.boxSizing = 'border-box';
     overlay.style.pointerEvents = 'none';
     overlay.style.border = '2px solid #8B5CF6';
     overlay.style.backgroundColor = 'rgba(139, 92, 246, 0.25)';
     overlay.style.zIndex = '2147483647';
     overlay.style.display = 'none';
-    overlay.style.transition = 'all 0.08s ease';
+    overlay.style.transition = 'all 0.06s ease';
     overlay.style.borderRadius = '3px';
-    (document.body || document.documentElement).appendChild(overlay);
+    document.documentElement.appendChild(overlay);
 
     function updateOverlay(el) {
+        if (!el || !el.getBoundingClientRect) return;
         var r = el.getBoundingClientRect();
-        overlay.style.left = r.left + 'px';
-        overlay.style.top = r.top + 'px';
+        var sx = window.pageXOffset || document.documentElement.scrollLeft || 0;
+        var sy = window.pageYOffset || document.documentElement.scrollTop || 0;
+        overlay.style.left = (r.left + sx) + 'px';
+        overlay.style.top = (r.top + sy) + 'px';
         overlay.style.width = r.width + 'px';
         overlay.style.height = r.height + 'px';
         overlay.style.display = 'block';
     }
+
+    window.addEventListener('scroll', function() {
+        if (window.__betermux_inspect_mode && window.__betermux_last_el) {
+            updateOverlay(window.__betermux_last_el);
+        }
+    }, true);
+    window.addEventListener('resize', function() {
+        if (window.__betermux_inspect_mode && window.__betermux_last_el) {
+            updateOverlay(window.__betermux_last_el);
+        }
+    });
 
     document.addEventListener('click', function(e) {
         if (!window.__betermux_inspect_mode) return;
@@ -327,7 +380,7 @@ private const val INSPECTOR_JS = """
         e.stopPropagation();
         var el = e.target;
         if (!el || el === overlay) return;
-
+        window.__betermux_last_el = el;
         updateOverlay(el);
 
         var outerHTML = el.outerHTML || '';
@@ -403,12 +456,16 @@ fun EmbeddedDevBrowser(
             val raw = WebSettings.getDefaultUserAgent(context)
                 .replace("; wv", "")
                 .replace("Version/4.0 ", "")
-            // Google OAuth rejects WebView strings if Chrome/Mobile markers were stripped; ensure clean Chrome token
+                .replace(Regex("\\s+"), " ")
+                .trim()
             if (raw.contains("Chrome/")) raw else
-                "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         } catch (_: Exception) {
-            "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
         }
+    }
+    val googleAuthUserAgent = remember {
+        "Mozilla/5.0 (Android 14; Mobile; rv:132.0) Gecko/132.0 Firefox/132.0"
     }
 
     var inspectMode by remember { mutableStateOf(false) }
@@ -441,6 +498,11 @@ fun EmbeddedDevBrowser(
     var pageZoom by remember {
         mutableIntStateOf(browserPrefs.getInt(PREF_KEY_PAGE_ZOOM, 100).coerceIn(50, 300))
     }
+    var adBlockEnabled by remember {
+        mutableStateOf(browserPrefs.getBoolean(PREF_KEY_AD_BLOCK, true))
+    }
+    var blockedAdsCount by remember { mutableIntStateOf(0) }
+    var showGoogleSignInFallback by remember { mutableStateOf(false) }
 
     val liveServers = remember { mutableStateListOf<LocalhostServerManager.LocalhostServer>() }
     suspend fun refreshLiveServers() {
@@ -517,6 +579,54 @@ fun EmbeddedDevBrowser(
     fun evaluateInspection(enabled: Boolean) {
         webViewRef?.evaluateJavascript(INSPECTOR_JS) {
             webViewRef?.evaluateJavascript("__setInspectMode($enabled);", null)
+        }
+    }
+
+    fun applyDesktopViewportJs(wv: WebView?, desktop: Boolean) {
+        if (wv == null || !jsEnabled) return
+        val js = if (desktop) {
+            """
+            (function() {
+                var meta = document.querySelector('meta[name="viewport"]');
+                if (!meta) {
+                    meta = document.createElement('meta');
+                    meta.name = 'viewport';
+                    document.head && document.head.appendChild(meta);
+                }
+                if (meta) {
+                    meta.setAttribute('content', 'width=1280, initial-scale=0.35, user-scalable=yes');
+                }
+                window.dispatchEvent(new Event('resize'));
+            })();
+            """.trimIndent()
+        } else {
+            """
+            (function() {
+                var meta = document.querySelector('meta[name="viewport"]');
+                if (meta && meta.getAttribute('content') && meta.getAttribute('content').indexOf('width=1280') !== -1) {
+                    meta.setAttribute('content', 'width=device-width, initial-scale=1.0');
+                    window.dispatchEvent(new Event('resize'));
+                }
+            })();
+            """.trimIndent()
+        }
+        wv.evaluateJavascript(js, null)
+    }
+
+    fun isGoogleAuthUrl(url: String?): Boolean {
+        val host = url?.let { Uri.parse(it).host?.lowercase(Locale.ROOT) } ?: return false
+        return host == "accounts.google.com" || host == "accounts.youtube.com" || host == "myaccount.google.com"
+    }
+
+    fun syncUserAgentForUrl(wv: WebView?, url: String?) {
+        if (wv == null) return
+        val targetUa = when {
+            isDesktopMode -> desktopUserAgent
+            isGoogleAuthUrl(url) -> googleAuthUserAgent
+            else -> mobileUserAgent
+        }
+        if (wv.settings.userAgentString != targetUa) {
+            wv.settings.userAgentString = targetUa
         }
     }
 
@@ -751,60 +861,86 @@ fun EmbeddedDevBrowser(
 
                     Spacer(modifier = Modifier.width(3.dp))
 
-                    // Compact URL Input Box
+                    // Modern Pill URL Input Box with security & ad-block indicators
                     Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isUrlFocused) MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+                            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                        ),
                         modifier = Modifier
                             .weight(1f)
-                            .height(32.dp)
+                            .height(34.dp)
                     ) {
-                        Box(
+                        Row(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(horizontal = 10.dp),
-                            contentAlignment = Alignment.CenterStart
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            BasicTextField(
-                                value = urlText,
-                                onValueChange = { urlText = it },
-                                singleLine = true,
-                                textStyle = TextStyle(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                ),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Uri,
-                                    imeAction = ImeAction.Go
-                                ),
-                                keyboardActions = KeyboardActions(
-                                    onGo = {
-                                        loadUrl(urlText)
-                                        focusManager.clearFocus()
-                                    }
-                                ),
-                                decorationBox = { innerTextField ->
-                                    if (urlText.isEmpty()) {
-                                        Text(
-                                            "localhost:3000",
-                                            style = TextStyle(
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = 12.sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                            if (currentUrl.startsWith("https://")) {
+                                Icon(
+                                    Icons.Filled.Lock,
+                                    contentDescription = "HTTPS",
+                                    modifier = Modifier.size(13.dp),
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                BasicTextField(
+                                    value = urlText,
+                                    onValueChange = { urlText = it },
+                                    singleLine = true,
+                                    textStyle = TextStyle(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Uri,
+                                        imeAction = ImeAction.Go
+                                    ),
+                                    keyboardActions = KeyboardActions(
+                                        onGo = {
+                                            loadUrl(urlText)
+                                            focusManager.clearFocus()
+                                        }
+                                    ),
+                                    decorationBox = { innerTextField ->
+                                        if (urlText.isEmpty()) {
+                                            Text(
+                                                "localhost:3000 or URL",
+                                                style = TextStyle(
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 12.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                                )
                                             )
-                                        )
-                                    }
-                                    innerTextField()
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .onFocusChanged { focusState ->
-                                        isUrlFocused = focusState.isFocused
-                                    }
-                            )
+                                        }
+                                        innerTextField()
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .onFocusChanged { focusState ->
+                                            isUrlFocused = focusState.isFocused
+                                        }
+                                )
+                            }
+                            if (adBlockEnabled) {
+                                Icon(
+                                    Icons.Filled.Shield,
+                                    contentDescription = "Ad blocker active ($blockedAdsCount blocked)",
+                                    modifier = Modifier.size(13.dp),
+                                    tint = MaterialTheme.colorScheme.tertiary
+                                )
+                            }
                         }
                     }
 
@@ -835,12 +971,16 @@ fun EmbeddedDevBrowser(
                     IconButton(
                         onClick = {
                             isDesktopMode = !isDesktopMode
-                            webViewRef?.settings?.apply {
-                                userAgentString = if (isDesktopMode) desktopUserAgent else mobileUserAgent
-                                useWideViewPort = true
-                                loadWithOverviewMode = isDesktopMode
+                            webViewRef?.let { wv ->
+                                wv.settings.apply {
+                                    userAgentString = if (isDesktopMode) desktopUserAgent else mobileUserAgent
+                                    useWideViewPort = true
+                                    loadWithOverviewMode = isDesktopMode
+                                }
+                                if (isDesktopMode) wv.setInitialScale(0)
+                                applyDesktopViewportJs(wv, isDesktopMode)
+                                wv.reload()
                             }
-                            webViewRef?.reload()
                             Toast.makeText(
                                 context,
                                 if (isDesktopMode) "Desktop mode enabled" else "Mobile mode enabled",
@@ -1129,8 +1269,17 @@ fun EmbeddedDevBrowser(
                             }, "DevToolsBridge")
 
                             webViewClient = object : WebViewClient() {
+                                override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                                    if (adBlockEnabled && AdBlocker.isAdUrl(request?.url)) {
+                                        blockedAdsCount++
+                                        return AdBlocker.emptyResponse()
+                                    }
+                                    return super.shouldInterceptRequest(view, request)
+                                }
+
                                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                                     val reqUrl = request?.url?.toString()
+                                    syncUserAgentForUrl(view, reqUrl)
                                     return handleCustomSchemeOrIntent(reqUrl) { fallback ->
                                         view?.loadUrl(fallback)
                                     }
@@ -1138,6 +1287,8 @@ fun EmbeddedDevBrowser(
 
                                 override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                                     super.onPageStarted(view, url, favicon)
+                                    syncUserAgentForUrl(view, url)
+                                    showGoogleSignInFallback = false
                                     isPageLoading = true
                                     loadProgress = 10
                                     if (url != null) {
@@ -1169,9 +1320,21 @@ fun EmbeddedDevBrowser(
                                     loadProgress = 100
                                     onProgressChanged?.invoke(100)
                                     onLoadingChanged?.invoke(false)
+                                    if (isDesktopMode) {
+                                        applyDesktopViewportJs(view, true)
+                                    }
                                     evaluateInspection(inspectMode)
                                     if (pageZoom != 100) {
                                         applyPageZoom(view, pageZoom)
+                                    }
+                                    if (isGoogleAuthUrl(url) && jsEnabled) {
+                                        view?.evaluateJavascript(
+                                            "(document.body && document.body.innerText && document.body.innerText.indexOf('disallowed_useragent') !== -1) || (location.href.indexOf('disallowed_useragent') !== -1)"
+                                        ) { res ->
+                                            if (res == "true") {
+                                                showGoogleSignInFallback = true
+                                            }
+                                        }
                                     }
 
                                     if (url != null && url != "about:blank") {
@@ -1241,14 +1404,23 @@ fun EmbeddedDevBrowser(
                                         )
                                         configureSharedWebView(this)
                                         webViewClient = object : WebViewClient() {
+                                            override fun shouldInterceptRequest(pv: WebView?, req: WebResourceRequest?): WebResourceResponse? {
+                                                if (adBlockEnabled && AdBlocker.isAdUrl(req?.url)) {
+                                                    blockedAdsCount++
+                                                    return AdBlocker.emptyResponse()
+                                                }
+                                                return super.shouldInterceptRequest(pv, req)
+                                            }
                                             override fun shouldOverrideUrlLoading(pv: WebView?, req: WebResourceRequest?): Boolean {
                                                 val reqUrl = req?.url?.toString()
+                                                syncUserAgentForUrl(pv, reqUrl)
                                                 return handleCustomSchemeOrIntent(reqUrl) { fallback ->
                                                     pv?.loadUrl(fallback)
                                                 }
                                             }
                                             override fun onPageStarted(pv: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                                                 super.onPageStarted(pv, url, favicon)
+                                                syncUserAgentForUrl(pv, url)
                                                 if (url != null) oauthPopupUrl = url
                                             }
                                             override fun onPageFinished(pv: WebView?, url: String?) {
@@ -1356,6 +1528,44 @@ fun EmbeddedDevBrowser(
                         } catch (ignored: Exception) {}
                     }
                 )
+
+                // Google Sign-In fallback banner if Google blocks embedded WebView
+                if (showGoogleSignInFallback) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                "Google blocked embedded sign-in.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            FilledTonalButton(
+                                onClick = { openInExternalBrowser(currentUrl) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text("Open in Browser", fontSize = 11.sp)
+                            }
+                            IconButton(
+                                onClick = { showGoogleSignInFallback = false },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(Icons.Filled.Close, contentDescription = "Dismiss", modifier = Modifier.size(14.dp))
+                            }
+                        }
+                    }
+                }
 
                 // Inspect Mode Indicator Banner
                 if (inspectMode && selectedElement == null) {
@@ -1758,6 +1968,31 @@ fun EmbeddedDevBrowser(
                             isDesktopMode = it
                             browserPrefs.edit().putBoolean(PREF_KEY_DESKTOP_DEFAULT, it).apply()
                             webViewRef?.settings?.userAgentString = if (it) desktopUserAgent else mobileUserAgent
+                            webViewRef?.reload()
+                        }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Ad Blocker", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            if (adBlockEnabled) "Enabled ($blockedAdsCount blocked this session)" else "Block ads and trackers",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = adBlockEnabled,
+                        onCheckedChange = {
+                            adBlockEnabled = it
+                            browserPrefs.edit().putBoolean(PREF_KEY_AD_BLOCK, it).apply()
                             webViewRef?.reload()
                         }
                     )

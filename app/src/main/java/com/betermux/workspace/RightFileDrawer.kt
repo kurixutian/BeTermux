@@ -1,5 +1,7 @@
 package com.betermux.workspace
 
+import android.os.Environment
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -24,8 +26,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.NoteAdd
@@ -47,6 +51,8 @@ import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -54,6 +60,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -83,10 +90,24 @@ import com.betermux.compose.MenuItemDivider
 import com.betermux.compose.outlinedMenuCard
 import com.betermux.theme.LocalWarpPalette
 import com.betermux.theme.rememberReduceMotion
+import com.termux.app.activities.ArchiveExtractDialog
+import com.termux.app.activities.ClipboardOperation
 import com.termux.app.activities.FileCategory
+import com.termux.app.activities.FileClipboardState
+import com.termux.app.activities.IMAGE_EXTENSIONS
+import com.termux.app.activities.PropertiesDialog
 import com.termux.app.activities.categorizeFile
+import com.termux.app.activities.extractArchive
+import com.termux.app.activities.installApk
+import com.termux.app.activities.installDeb
+import com.termux.app.activities.isArchiveFile
+import com.termux.app.activities.setWallpaperFromFile
+import com.termux.app.activities.shareFileEntry
+import com.termux.app.activities.transferFileItemsToDir
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 private enum class CreateEntryKind {
@@ -139,7 +160,46 @@ fun RightFileDrawer(
     var rootError by remember(rootPath) { mutableStateOf<FileTreeError?>(null) }
     var pendingCreate by remember { mutableStateOf<PendingCreateTarget?>(null) }
     var pendingDelete by remember { mutableStateOf<FileTreeNode?>(null) }
+    var pendingRename by remember { mutableStateOf<FileTreeNode?>(null) }
+    var propertiesTarget by remember { mutableStateOf<File?>(null) }
+    var extractDialogFile by remember { mutableStateOf<File?>(null) }
+    var clipboardState by remember { mutableStateOf(FileClipboardState()) }
     var pendingUndo by remember { mutableStateOf<DeletedEntry?>(null) }
+    val downloadsDir = remember { File(Environment.getExternalStorageDirectory(), "Download") }
+
+    fun showMessage(msg: String) {
+        if (onShowMessage != null) {
+            onShowMessage.invoke(msg)
+        } else {
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun transferToDir(
+        items: List<File>,
+        destDir: File,
+        isMove: Boolean,
+        clearClipboardOnSuccess: Boolean = false
+    ) {
+        if (items.isEmpty()) return
+        scope.launch {
+            val (successCount, failCount, lastError) = transferFileItemsToDir(
+                context = context,
+                itemsToTransfer = items,
+                destDir = destDir,
+                isMove = isMove
+            )
+            reloadNonce += 1
+            val action = if (isMove) "Moved" else "Copied"
+            showMessage(
+                "$action $successCount item(s)" +
+                    if (failCount > 0) " ($failCount failed${lastError?.let { ": $it" } ?: ""})" else ""
+            )
+            if (clearClipboardOnSuccess && failCount == 0) {
+                clipboardState = FileClipboardState()
+            }
+        }
+    }
 
     suspend fun loadRootPreservingExpanded(expandedSnapshot: Set<String>) {
         if (rootPath.isBlank()) {
@@ -460,16 +520,64 @@ fun RightFileDrawer(
                             items = visibleNodes,
                             key = { it.path }
                         ) { node ->
+                            val nodeFile = File(node.path)
+                            val targetDir = if (node.isDirectory) nodeFile else (nodeFile.parentFile ?: File(rootPath))
                             FileTreeRow(
                                 node = node,
                                 rootPath = rootPath,
+                                hasClipboardItems = clipboardState.pendingOperation != null && clipboardState.selectedItems.isNotEmpty(),
                                 onToggleDir = { expandOrRetryNode(node) },
-                                onOpenFile = { onOpenFile(File(node.path)) },
-                                onOpenExternally = { onOpenExternally(File(node.path)) },
+                                onOpenFile = { onOpenFile(nodeFile) },
+                                onOpenExternally = { onOpenExternally(nodeFile) },
                                 onCopyPath = { onCopyPath(node.path) },
                                 onOpenTerminalHere = { dirPath -> onOpenTerminalHere(dirPath) },
                                 onCreateInDir = { kind ->
-                                    pendingCreate = PendingCreateTarget(File(node.path), kind)
+                                    pendingCreate = PendingCreateTarget(nodeFile, kind)
+                                },
+                                onShare = { shareFileEntry(context, nodeFile) },
+                                onRename = { pendingRename = node },
+                                onProperties = { propertiesTarget = nodeFile },
+                                onCdToPath = { dirPath -> onOpenTerminalHere(dirPath) },
+                                onExtractHere = {
+                                    scope.launch {
+                                        val ok = withContext(Dispatchers.IO) {
+                                            extractArchive(nodeFile, targetDir)
+                                        }
+                                        reloadNonce += 1
+                                        showMessage(if (ok) "Extracted to ${targetDir.name}" else "Extraction failed")
+                                    }
+                                },
+                                onExtractToFolder = { extractDialogFile = nodeFile },
+                                onSetAsWallpaper = {
+                                    scope.launch { setWallpaperFromFile(context, nodeFile) }
+                                },
+                                onInstallApk = { installApk(context, nodeFile) },
+                                onInstallDeb = { installDeb(context, nodeFile) },
+                                onPasteHere = {
+                                    val op = clipboardState.pendingOperation
+                                    val items = clipboardState.selectedItems
+                                    if (op != null && items.isNotEmpty()) {
+                                        transferToDir(
+                                            items = items,
+                                            destDir = targetDir,
+                                            isMove = op == ClipboardOperation.MOVE,
+                                            clearClipboardOnSuccess = true
+                                        )
+                                    }
+                                },
+                                onCopy = {
+                                    clipboardState = FileClipboardState(ClipboardOperation.COPY, listOf(nodeFile))
+                                    showMessage("Copied ${node.name} to clipboard")
+                                },
+                                onMove = {
+                                    clipboardState = FileClipboardState(ClipboardOperation.MOVE, listOf(nodeFile))
+                                    showMessage("Ready to move ${node.name}")
+                                },
+                                onCopyToDownloads = {
+                                    transferToDir(listOf(nodeFile), downloadsDir, isMove = false)
+                                },
+                                onMoveToDownloads = {
+                                    transferToDir(listOf(nodeFile), downloadsDir, isMove = true)
                                 },
                                 onDelete = { pendingDelete = node }
                             )
@@ -636,6 +744,77 @@ fun RightFileDrawer(
         )
     }
 
+    val renameTarget = pendingRename
+    if (renameTarget != null) {
+        var renameText by remember(renameTarget.path) { mutableStateOf(renameTarget.name) }
+        AlertDialog(
+            onDismissRequest = { pendingRename = null },
+            title = { Text("Rename") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    label = { Text("New name") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("rename_entry_name_input")
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = renameText.trim()
+                        val src = File(renameTarget.path)
+                        if (trimmed.isNotEmpty() && trimmed != renameTarget.name) {
+                            val dest = File(src.parentFile, trimmed)
+                            try {
+                                if (src.renameTo(dest)) {
+                                    reloadNonce += 1
+                                    showMessage("Renamed to $trimmed")
+                                } else {
+                                    showMessage("Rename failed")
+                                }
+                            } catch (e: Exception) {
+                                showMessage("Error: ${e.message}")
+                            }
+                        }
+                        pendingRename = null
+                    },
+                    modifier = Modifier.testTag("rename_entry_confirm")
+                ) { Text("Rename") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRename = null }) { Text("Cancel") }
+            }
+        )
+    }
+
+    propertiesTarget?.let { file ->
+        PropertiesDialog(
+            file = file,
+            onDismiss = { propertiesTarget = null },
+            onRefresh = { reloadNonce += 1 }
+        )
+    }
+
+    extractDialogFile?.let { file ->
+        ArchiveExtractDialog(
+            file = file,
+            onDismiss = { extractDialogFile = null },
+            onExtract = { destDir ->
+                extractDialogFile = null
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        extractArchive(file, destDir)
+                    }
+                    reloadNonce += 1
+                    showMessage(if (ok) "Extracted to ${destDir.name}" else "Extraction failed")
+                }
+            }
+        )
+    }
+
     val deleteTarget = pendingDelete
     if (deleteTarget != null) {
         DeleteEntryDialog(
@@ -714,12 +893,27 @@ private fun DrawerToolbarChip(
 private fun FileTreeRow(
     node: FileTreeNode,
     rootPath: String,
+    hasClipboardItems: Boolean,
     onToggleDir: () -> Unit,
     onOpenFile: () -> Unit,
     onOpenExternally: () -> Unit,
     onCopyPath: () -> Unit,
     onOpenTerminalHere: (String) -> Unit,
     onCreateInDir: (CreateEntryKind) -> Unit,
+    onShare: () -> Unit,
+    onRename: () -> Unit,
+    onProperties: () -> Unit,
+    onCdToPath: (String) -> Unit,
+    onExtractHere: () -> Unit,
+    onExtractToFolder: () -> Unit,
+    onSetAsWallpaper: () -> Unit,
+    onInstallApk: () -> Unit,
+    onInstallDeb: () -> Unit,
+    onPasteHere: () -> Unit,
+    onCopy: () -> Unit,
+    onMove: () -> Unit,
+    onCopyToDownloads: () -> Unit,
+    onMoveToDownloads: () -> Unit,
     onDelete: () -> Unit
 ) {
     val palette = LocalWarpPalette.current
@@ -728,6 +922,14 @@ private fun FileTreeRow(
     var menuExpanded by remember { mutableStateOf(false) }
 
     val fileObj = remember(node.path) { File(node.path) }
+    val ext = remember(node.path) { fileObj.extension.lowercase() }
+    val isArchive = remember(node.path, node.isDirectory) { !node.isDirectory && isArchiveFile(fileObj) }
+    val isImage = remember(ext, node.isDirectory) { !node.isDirectory && ext in IMAGE_EXTENSIONS }
+    val isApk = remember(ext, node.isDirectory) { !node.isDirectory && ext == "apk" }
+    val isDeb = remember(ext, node.isDirectory) { !node.isDirectory && ext == "deb" }
+    val terminalDir = remember(node.path, node.isDirectory, rootPath) {
+        if (node.isDirectory) node.path else (fileObj.parent ?: rootPath)
+    }
     val category = remember(node.path, node.isDirectory) {
         if (node.isDirectory) FileCategory.FOLDER else categorizeFile(fileObj)
     }
@@ -859,67 +1061,75 @@ private fun FileTreeRow(
                 )
             }
 
-            DropdownMenu(
-                expanded = menuExpanded,
-                onDismissRequest = { menuExpanded = false },
-                modifier = Modifier.outlinedMenuCard()
-            ) {
-                DropdownMenuItem(
-                    text = { Text(openLabel) },
-                    onClick = {
-                        menuExpanded = false
-                        onOpenFile()
+            if (menuExpanded) {
+                val menuActions = buildList<Triple<String, Boolean, () -> Unit>> {
+                    add(Triple(openLabel, false, onOpenFile))
+                    if (!node.isDirectory) {
+                        add(Triple("Open Externally", false, onOpenExternally))
+                    } else {
+                        add(Triple("New File Here", false) { onCreateInDir(CreateEntryKind.FILE) })
+                        add(Triple("New Folder Here", false) { onCreateInDir(CreateEntryKind.FOLDER) })
                     }
-                )
-                if (!node.isDirectory) {
-                    DropdownMenuItem(
-                        text = { Text("Open Externally") },
-                        onClick = {
-                            menuExpanded = false
-                            onOpenExternally()
-                        }
-                    )
-                } else {
-                    DropdownMenuItem(
-                        text = { Text("New File Here") },
-                        onClick = {
-                            menuExpanded = false
-                            onCreateInDir(CreateEntryKind.FILE)
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text("New Folder Here") },
-                        onClick = {
-                            menuExpanded = false
-                            onCreateInDir(CreateEntryKind.FOLDER)
-                        }
-                    )
+                    add(Triple("Share", false, onShare))
+                    add(Triple("Copy Path", false, onCopyPath))
+                    add(Triple("Rename", false, onRename))
+                    add(Triple("Properties", false, onProperties))
+                    add(Triple("Open Terminal Here", false) { onOpenTerminalHere(terminalDir) })
+                    add(Triple(if (node.isDirectory) "cd to this folder" else "cd to this file path", false) { onCdToPath(terminalDir) })
+                    if (isArchive) {
+                        add(Triple("Extract Here", false, onExtractHere))
+                        add(Triple("Extract to Folder…", false, onExtractToFolder))
+                    }
+                    if (isImage) add(Triple("Set as Wallpaper", false, onSetAsWallpaper))
+                    if (isApk) add(Triple("Install APK", false, onInstallApk))
+                    if (isDeb) add(Triple("Install DEB (pkg)", false, onInstallDeb))
+                    if (hasClipboardItems) add(Triple("Paste Here", false, onPasteHere))
+                    add(Triple("Copy", false, onCopy))
+                    add(Triple("Move", false, onMove))
+                    add(Triple("Copy to Downloads", false, onCopyToDownloads))
+                    add(Triple("Move to Downloads", false, onMoveToDownloads))
+                    add(Triple("Delete", true, onDelete))
                 }
-                DropdownMenuItem(
-                    text = { Text("Copy Path") },
-                    onClick = {
-                        menuExpanded = false
-                        onCopyPath()
-                    }
-                )
-                DropdownMenuItem(
-                    text = { Text("Open Terminal Here") },
-                    onClick = {
-                        menuExpanded = false
-                        val terminalDir = if (node.isDirectory) {
-                            node.path
-                        } else {
-                            fileObj.parent ?: rootPath
+                AlertDialog(
+                    onDismissRequest = { menuExpanded = false },
+                    title = {
+                        Text(
+                            text = node.name,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    text = {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                        ) {
+                            menuActions.forEach { (label, isDanger, action) ->
+                                if (label == "Open Terminal Here" || label == "Paste Here" || label == "Delete") {
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(vertical = 4.dp),
+                                        color = palette.borderSubtle
+                                    )
+                                }
+                                Text(
+                                    text = label,
+                                    color = if (isDanger) palette.error else palette.textPrimary,
+                                    fontSize = 14.sp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable {
+                                            menuExpanded = false
+                                            action()
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 10.dp)
+                                )
+                            }
                         }
-                        onOpenTerminalHere(terminalDir)
-                    }
-                )
-                MenuItemDivider()
-                DropdownMenuItem(
-                    text = { Text("Delete", color = palette.error) },
-                    onClick = {
-                        menuExpanded = false
-                        onDelete()
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { menuExpanded = false }) { Text("Cancel") }
                     }
                 )
             }

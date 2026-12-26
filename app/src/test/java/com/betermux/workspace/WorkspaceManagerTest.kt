@@ -121,4 +121,22 @@ class WorkspaceManagerTest {
         assertEquals(WorkspaceSleepState.AWAKE, WorkspaceManager.getSleepState(w2.id))
         assertEquals(WorkspaceSleepState.AWAKE, WorkspaceManager.getSleepState(DEFAULT_WORKSPACE_ID))
     }
+
+    @Test
+    fun homeWorkspaceFirstThenFavoritesThenProgressOrder() {
+        val done = WorkspaceManager.createWorkspace("Done", "/tmp/done")
+        val wip = WorkspaceManager.createWorkspace("WIP", "/tmp/wip")
+        val paused = WorkspaceManager.createWorkspace("Paused", "/tmp/paused")
+        val fav = WorkspaceManager.createWorkspace("Fav", "/tmp/fav")
+
+        WorkspaceManager.setWorkspaceProgress(done.id, ProjectProgress.COMPLETED)
+        WorkspaceManager.setWorkspaceProgress(wip.id, ProjectProgress.IN_PROGRESS)
+        WorkspaceManager.setWorkspaceProgress(paused.id, ProjectProgress.PAUSED)
+        WorkspaceManager.setWorkspaceProgress(fav.id, ProjectProgress.COMPLETED)
+        WorkspaceManager.toggleWorkspaceFavorite(fav.id)
+
+        val ids = WorkspaceManager.state.value.workspaces.map { it.id }
+        assertEquals(listOf(DEFAULT_WORKSPACE_ID, fav.id, wip.id, paused.id, done.id), ids)
+        assertEquals("Home", WorkspaceManager.state.value.workspaces.first().name)
+    }
 }

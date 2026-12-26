@@ -4,7 +4,16 @@ import android.content.Context
 import android.widget.Toast
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.collectAsState
+import com.betermux.workspace.ProjectWorkspace
+import com.betermux.workspace.WorkspaceManager
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -120,6 +129,10 @@ fun LocalhostServersTab(
     var showStartDialog by remember { mutableStateOf(false) }
     var startPath by remember { mutableStateOf("") }
     var startPort by remember { mutableStateOf("") }
+    val workspaceState by WorkspaceManager.state.collectAsState()
+    var portConfigVersion by remember { mutableStateOf(0) }
+    var editingWorkspace by remember { mutableStateOf<ProjectWorkspace?>(null) }
+    var editingPortText by remember { mutableStateOf("") }
 
     suspend fun reload() {
         refreshing = true
@@ -227,7 +240,7 @@ fun LocalhostServersTab(
                                 Text("Retry")
                             }
                         }
-                    } else if (servers.isEmpty() && !refreshing) {
+                    } else if (servers.isEmpty() && workspaceState.workspaces.isEmpty() && !refreshing) {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
@@ -260,6 +273,16 @@ fun LocalhostServersTab(
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
+                            if (servers.isNotEmpty()) {
+                                item(key = "hdr_active") {
+                                    Text(
+                                        "ACTIVE SERVERS",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp),
+                                    )
+                                }
+                            }
                             items(servers, key = { "${it.port}:${it.pid ?: -1}" }) { server ->
                                 val isStopping = stoppingPort == server.port
                                 WarpCard(modifier = Modifier.fillMaxWidth()) {
@@ -382,6 +405,115 @@ fun LocalhostServersTab(
                                     }
                                 }
                             }
+                            if (workspaceState.workspaces.isNotEmpty()) {
+                                item(key = "hdr_projects") {
+                                    Spacer(Modifier.height(4.dp))
+                                    Text(
+                                        "PROJECT PORTS",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 2.dp, vertical = 2.dp),
+                                    )
+                                }
+                                items(workspaceState.workspaces, key = { "ws_${it.id}_$portConfigVersion" }) { ws ->
+                                    val assignedPort = remember(ws.rootPath, portConfigVersion) {
+                                        BeTermuxSettings.getLocalhostPort(context, ws.rootPath)
+                                    }
+                                    val liveMatch = servers.firstOrNull { it.port == assignedPort }
+                                    WarpCard(modifier = Modifier.fillMaxWidth()) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(
+                                                        if (liveMatch != null) palette.success
+                                                        else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                                                    ),
+                                            )
+                                            Spacer(Modifier.width(10.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                ) {
+                                                    Text(
+                                                        ws.name,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = FontWeight.Medium,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Text(
+                                                        if (assignedPort in 1024..65535) ":$assignedPort" else "No port",
+                                                        style = MaterialTheme.typography.labelMedium.copy(
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        ),
+                                                        color = if (assignedPort in 1024..65535) MaterialTheme.colorScheme.primary
+                                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
+                                                Text(
+                                                    ws.rootPath,
+                                                    style = MaterialTheme.typography.bodySmall.copy(
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 11.sp,
+                                                    ),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    editingWorkspace = ws
+                                                    editingPortText = if (assignedPort in 1024..65535) assignedPort.toString() else ""
+                                                },
+                                                modifier = Modifier.size(34.dp),
+                                            ) {
+                                                Icon(
+                                                    Icons.Filled.Edit,
+                                                    contentDescription = "Assign port for ${ws.name}",
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                            if (liveMatch != null) {
+                                                Spacer(Modifier.width(4.dp))
+                                                FilledTonalButton(
+                                                    onClick = { onOpenUrl("http://127.0.0.1:${liveMatch.port}") },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                    modifier = Modifier.height(34.dp),
+                                                ) {
+                                                    Text("Open", fontSize = 12.sp)
+                                                }
+                                            } else if (assignedPort in 1024..65535 && onStartServer != null) {
+                                                Spacer(Modifier.width(4.dp))
+                                                FilledTonalButton(
+                                                    onClick = { onStartServer(ws.rootPath, assignedPort) },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                    modifier = Modifier.height(34.dp),
+                                                ) {
+                                                    Icon(
+                                                        Icons.Filled.PlayArrow,
+                                                        contentDescription = "Start server",
+                                                        modifier = Modifier.size(14.dp),
+                                                    )
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text("Start", fontSize = 12.sp)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -395,6 +527,26 @@ fun LocalhostServersTab(
                     title = { Text("Start local server") },
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (workspaceState.workspaces.isNotEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    workspaceState.workspaces.forEach { ws ->
+                                        FilterChip(
+                                            selected = startPath.trim() == ws.rootPath,
+                                            onClick = {
+                                                startPath = ws.rootPath
+                                                val remembered = BeTermuxSettings.getLocalhostPort(context, ws.rootPath)
+                                                startPort = (if (remembered in 1024..65535) remembered else 8000).toString()
+                                            },
+                                            label = { Text(ws.name, maxLines = 1) },
+                                        )
+                                    }
+                                }
+                            }
                             OutlinedTextField(
                                 value = startPath,
                                 onValueChange = {
@@ -423,7 +575,10 @@ fun LocalhostServersTab(
                         Button(
                             enabled = valid,
                             onClick = {
-                                onStartServer(startPath.trim(), portNum!!)
+                                val trimmed = startPath.trim()
+                                BeTermuxSettings.setLocalhostPort(context, trimmed, portNum!!)
+                                portConfigVersion++
+                                onStartServer(trimmed, portNum)
                                 showStartDialog = false
                             },
                         ) {
@@ -433,6 +588,55 @@ fun LocalhostServersTab(
                     dismissButton = {
                         FilledTonalButton(onClick = { showStartDialog = false }) {
                             Text("Cancel")
+                        }
+                    },
+                )
+            }
+            editingWorkspace?.let { ws ->
+                val parsed = editingPortText.toIntOrNull()
+                val valid = editingPortText.isEmpty() || (parsed != null && parsed in 1024..65535)
+                AlertDialog(
+                    onDismissRequest = { editingWorkspace = null },
+                    title = { Text("Port for ${ws.name}") },
+                    text = {
+                        OutlinedTextField(
+                            value = editingPortText,
+                            onValueChange = { editingPortText = it.filter(Char::isDigit) },
+                            label = { Text("Fixed Port (1024–65535)") },
+                            placeholder = { Text("e.g. 5173") },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            supportingText = { Text("Saved per project even when stopped. Leave blank to clear.") },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            enabled = valid,
+                            onClick = {
+                                BeTermuxSettings.setLocalhostPort(context, ws.rootPath, parsed ?: -1)
+                                portConfigVersion++
+                                editingWorkspace = null
+                            },
+                        ) {
+                            Text("Save")
+                        }
+                    },
+                    dismissButton = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (editingPortText.isNotEmpty()) {
+                                TextButton(onClick = {
+                                    BeTermuxSettings.setLocalhostPort(context, ws.rootPath, -1)
+                                    portConfigVersion++
+                                    editingWorkspace = null
+                                }) {
+                                    Text("Clear")
+                                }
+                            }
+                            FilledTonalButton(onClick = { editingWorkspace = null }) {
+                                Text("Cancel")
+                            }
                         }
                     },
                 )

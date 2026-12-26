@@ -25,6 +25,8 @@ import android.widget.EditText;
 import android.widget.RelativeLayout;
 import android.widget.Toast;
 
+import androidx.lifecycle.LifecycleOwnerKt;
+import com.betermux.features.AntigravityQuotaManager;
 import com.termux.BuildConfig;
 import com.termux.R;
 import com.termux.app.api.file.FileReceiverActivity;
@@ -783,6 +785,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
         if (mSpeechInputManager != null) { mSpeechInputManager.destroy(); mSpeechInputManager = null; }
         if (mAutoCorrectHandler != null) { mAutoCorrectHandler.destroy(); mAutoCorrectHandler = null; }
+        AntigravityQuotaManager.INSTANCE.stopPolling();
         mTabStatusHandler.removeCallbacksAndMessages(null);
 
         for (BrowserTab tab : mOpenBrowserTabs) {
@@ -1068,6 +1071,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             );
             mChromeController.setVisibleModes(!mStatusLineMode, mStatusLineMode);
         }
+        AntigravityQuotaManager.INSTANCE.startPolling(this, LifecycleOwnerKt.getLifecycleScope(this));
         if (topChrome != null) {
             topChrome.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
                 if (left != oldLeft || top != oldTop || right != oldRight || bottom != oldBottom) {
@@ -1184,6 +1188,11 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             @Override
             public void onOpenSettings() {
                 openSettings();
+            }
+
+            @Override
+            public void onOpenAntigravityQuota() {
+                openAntigravityQuotaDialog();
             }
 
             @Override
@@ -1762,6 +1771,21 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         updateSessionTabs();
     }
 
+    public void openAntigravityQuotaDialog() {
+        TermuxDialogsCompose.showAntigravityQuotaDialog(this, () -> {
+            TerminalSession session = getCurrentSession();
+            if (session == null && mTermuxTerminalSessionActivityClient != null) {
+                session = mTermuxTerminalSessionActivityClient.getCurrentStoredSessionOrLast();
+            }
+            if (session != null && session.getEmulator() != null) {
+                session.getEmulator().paste("agy login\n");
+                switchToTerminalTab(session);
+            } else {
+                showToast("Open a terminal session to run agy login", true);
+            }
+        });
+    }
+
     /** Types a cd command into the active terminal session (used by file manager long-press actions). */
     public void cdCurrentSessionTo(String path) {
         TerminalSession session = getCurrentSession();
@@ -2032,13 +2056,18 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
 
 
+    public void requestShowImeOnWindowFocus() {
+        mRestoreImeOnFocusRegain = true;
+    }
+
     private void syncFloatingWindowFocusState() {
         if (mTermuxActivityRootView != null) {
             mTermuxActivityRootView.resetMarginState();
         }
         if (!isOverlayTabActive() && mTerminalView != null) {
-            if (com.termux.shared.view.ViewUtils.isFloatingMultiWindow(this)
-                    && (mPreferences == null || mPreferences.isSoftKeyboardEnabled())) {
+            boolean inMultiWindow = (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N && isInMultiWindowMode())
+                || com.termux.shared.view.ViewUtils.isFloatingMultiWindow(this);
+            if (inMultiWindow && (mPreferences == null || mPreferences.isSoftKeyboardEnabled())) {
                 com.termux.shared.view.KeyboardUtils.clearDisableSoftKeyboardFlags(this);
             }
             mTerminalView.setFocusable(true);
@@ -2300,6 +2329,29 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
                     }
                 }
             );
+        }
+    }
+
+    public void killWorkspaceSessions(@NonNull String workspaceId) {
+        if (mTermuxService == null) return;
+        List<TerminalSession> sessions = getTerminalSessionsForWorkspace(workspaceId);
+        if (sessions.isEmpty()) return;
+        if (isWorkspaceHibernationControllerReady()) {
+            getHibernationCoordinator().closeSessionsSequentially(
+                workspaceId,
+                sessions,
+                this::finishAndRemoveClosedSession,
+                () -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        updateSessionTabs();
+                    }
+                }
+            );
+        } else {
+            for (TerminalSession session : sessions) {
+                finishAndRemoveClosedSession(session);
+            }
+            updateSessionTabs();
         }
     }
 

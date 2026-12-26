@@ -48,11 +48,16 @@ internal object WorkspaceStore {
 
                 val rawName = if (obj.isNull("name")) "" else obj.optString("name", "").trim()
                 val name = when {
+                    id == DEFAULT_WORKSPACE_ID && (rawName.isEmpty() || rawName.equals("Default", ignoreCase = true)) -> DEFAULT_WORKSPACE_NAME
                     rawName.isNotEmpty() -> rawName
-                    id == DEFAULT_WORKSPACE_ID -> DEFAULT_WORKSPACE_NAME
                     else -> rootPath.substringAfterLast('/').ifEmpty { id }
                 }
                 val sortOrder = obj.optInt("sortOrder", i)
+                val lastUsedAt = obj.optLong("lastUsedAt", 0L)
+                val progress = obj.optString("progress", "").let { raw ->
+                    ProjectProgress.entries.firstOrNull { it.name == raw } ?: ProjectProgress.NONE
+                }
+                val isFavorite = obj.optBoolean("isFavorite", false)
                 val handles = parseSessionHandles(obj.optJSONArray("sessionHandles"), seenHandles)
 
                 // Note: any legacy/unknown fields such as "isSleeping" are intentionally ignored (D4).
@@ -62,7 +67,10 @@ internal object WorkspaceStore {
                         name = name,
                         rootPath = rootPath,
                         sortOrder = sortOrder,
-                        sessionHandles = handles
+                        sessionHandles = handles,
+                        lastUsedAt = lastUsedAt,
+                        progress = progress,
+                        isFavorite = isFavorite
                     )
                 )
             }
@@ -81,6 +89,9 @@ internal object WorkspaceStore {
             obj.put("name", ws.name)
             obj.put("rootPath", ws.rootPath)
             obj.put("sortOrder", ws.sortOrder)
+            obj.put("lastUsedAt", ws.lastUsedAt)
+            obj.put("progress", ws.progress.name)
+            obj.put("isFavorite", ws.isFavorite)
             val handlesArray = JSONArray()
             for (handle in ws.sessionHandles) {
                 handlesArray.put(handle)

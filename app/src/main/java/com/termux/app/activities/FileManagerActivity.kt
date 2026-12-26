@@ -12,11 +12,14 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.OpenableColumns
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -53,15 +56,20 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Android
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
@@ -86,6 +94,7 @@ import androidx.compose.material.icons.filled.Unarchive
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.Wallpaper
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -221,7 +230,7 @@ private val TEXT_EXTENSIONS = CODE_EXTENSIONS + setOf(
     "txt", "md", "markdown", "log", "csv", "tsv", "diff", "patch"
 )
 
-private val IMAGE_EXTENSIONS = setOf(
+internal val IMAGE_EXTENSIONS = setOf(
     "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico"
 )
 
@@ -343,6 +352,12 @@ private fun FileBrowserScreen(
         val initial = initialPath?.let { File(it) }?.takeIf { it.isDirectory && it.canRead() }
         mutableStateOf(initial ?: homeDir)
     }
+    var backHistory by remember { mutableStateOf<List<File>>(emptyList()) }
+    var forwardHistory by remember { mutableStateOf<List<File>>(emptyList()) }
+    var customShortcuts by remember { mutableStateOf(loadCustomShortcuts(prefs)) }
+    var showPinShortcutDialog by remember { mutableStateOf(false) }
+    var pinShortcutLabel by remember { mutableStateOf("") }
+    var shortcutPendingRemove by remember { mutableStateOf<FolderShortcut?>(null) }
     val files = remember(currentDir, refreshKey, sortOption, showHidden, foldersFirst) {
         try {
             listDir(currentDir, sortOption, showHidden, foldersFirst)
@@ -378,13 +393,13 @@ private fun FileBrowserScreen(
     var overflowOpen by remember { mutableStateOf(false) }
     var optionsFile by remember { mutableStateOf<File?>(null) }
     var deleteFile by remember { mutableStateOf<File?>(null) }
-    var newFileDialog by remember { mutableStateOf(false) }
-    var newFolderDialog by remember { mutableStateOf(false) }
+    var newFileTargetDir by remember { mutableStateOf<File?>(null) }
+    var newFolderTargetDir by remember { mutableStateOf<File?>(null) }
 
     // --- Phase 2: Core File Operations ---
     var clipboardState by remember { mutableStateOf(FileClipboardState()) }
     var isMultiSelectMode by remember { mutableStateOf(false) }
-    var selectedFiles by remember { mutableStateOf<MutableSet<File>>(mutableSetOf()) }
+    var selectedFiles by remember { mutableStateOf<Set<File>>(emptySet()) }
 
     // --- Phase 3: Metadata ---
     var propertiesFile by remember { mutableStateOf<File?>(null) }
@@ -409,6 +424,23 @@ private fun FileBrowserScreen(
     // Coroutine scope for async operations
     val coroutineScope = rememberCoroutineScope()
 
+    val importFilesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        coroutineScope.launch {
+            val count = withContext(Dispatchers.IO) {
+                importUrisToDirectory(context, uris, currentDir)
+            }
+            onRefresh()
+            Toast.makeText(
+                context,
+                if (count > 0) "Imported $count file(s)" else "Import failed",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     fun closeSearch() {
         softwareKeyboardController?.hide()
         focusManager.clearFocus()
@@ -417,8 +449,36 @@ private fun FileBrowserScreen(
         searchScopeRecursive = false
     }
 
-    fun navigateToRoot(dir: File) {
+    fun openDir(dir: File) {
+        if (dir.absolutePath == currentDir.absolutePath) return
+        backHistory = (backHistory + currentDir).takeLast(50)
+        forwardHistory = emptyList()
         currentDir = dir
+    }
+
+    fun navigateBackHistory(): Boolean {
+        val prev = backHistory.lastOrNull() ?: return false
+        backHistory = backHistory.dropLast(1)
+        forwardHistory = (forwardHistory + currentDir).takeLast(50)
+        currentDir = prev
+        return true
+    }
+
+    fun navigateForwardHistory(): Boolean {
+        val next = forwardHistory.lastOrNull() ?: return false
+        forwardHistory = forwardHistory.dropLast(1)
+        backHistory = (backHistory + currentDir).takeLast(50)
+        currentDir = next
+        return true
+    }
+
+    fun canGoUpDir(): Boolean {
+        val parent = currentDir.parentFile ?: return false
+        return parent.exists() && parent.canRead()
+    }
+
+    fun navigateToRoot(dir: File) {
+        openDir(dir)
         if (searchQuery.isBlank()) closeSearch()
     }
 
@@ -429,8 +489,8 @@ private fun FileBrowserScreen(
         val canGoUp = parent != null && parent.exists() && parent.canRead() && !isHomeRoot && !isSdcardRoot
 
         if (canGoUp) {
-            currentDir = parent!!
-        } else {
+            openDir(parent!!)
+        } else if (!navigateBackHistory()) {
             onExit()
         }
     }
@@ -456,11 +516,11 @@ private fun FileBrowserScreen(
         }
 
         if (targetFile.isDirectory) {
-            currentDir = targetFile
+            openDir(targetFile)
             closeSearch()
             Toast.makeText(context, "Navigated to ${friendlyPath(targetFile.absolutePath, homeDir, sdcardDir)}", Toast.LENGTH_SHORT).show()
         } else {
-            currentDir = targetFile.parentFile ?: homeDir
+            openDir(targetFile.parentFile ?: homeDir)
             closeSearch()
             onOpenFile(targetFile)
             Toast.makeText(context, "Opened ${targetFile.name}", Toast.LENGTH_SHORT).show()
@@ -486,62 +546,37 @@ private fun FileBrowserScreen(
         renameText = ""
     }
 
+    fun transferItemsToDir(
+        itemsToTransfer: List<File>,
+        destDir: File,
+        isMove: Boolean,
+        onComplete: (Int, Int) -> Unit = { _, _ -> }
+    ) {
+        if (itemsToTransfer.isEmpty()) return
+        coroutineScope.launch {
+            val (successCount, failCount, lastError) = transferFileItemsToDir(
+                context = context,
+                itemsToTransfer = itemsToTransfer,
+                destDir = destDir,
+                isMove = isMove,
+                failureDisplayPath = { path -> friendlyPath(path, homeDir, sdcardDir) }
+            )
+            onRefresh()
+            val action = if (isMove) "Moved" else "Copied"
+            Toast.makeText(
+                context,
+                "$action $successCount item(s)" + if (failCount > 0) " ($failCount failed${lastError?.let { ": $it" } ?: ""})" else "",
+                if (failCount > 0) Toast.LENGTH_LONG else Toast.LENGTH_SHORT
+            ).show()
+            onComplete(successCount, failCount)
+        }
+    }
+
     fun pasteFiles(destDir: File) {
         val operation = clipboardState.pendingOperation ?: return
         val itemsToPaste = clipboardState.selectedItems
         if (itemsToPaste.isEmpty()) return
-
-        coroutineScope.launch {
-            var successCount = 0
-            var failCount = 0
-            var lastError: String? = null
-
-            fun failureReason(srcFile: File, destFile: File): String = when {
-                !srcFile.exists() -> "${srcFile.name} no longer exists"
-                !PermissionUtils.checkStoragePermission(context, PermissionUtils.isLegacyExternalStoragePossible(context)) ->
-                    "Grant storage permission in Settings, then retry"
-                !destDir.canWrite() -> "Cannot write to ${friendlyPath(destDir.absolutePath, homeDir, sdcardDir)}"
-                else -> "Failed to ${operation.readyVerb} ${srcFile.name}"
-            }
-
-            withContext(Dispatchers.IO) {
-                for (srcFile in itemsToPaste) {
-                    val destFile = File(destDir, srcFile.name)
-                    val isMove = operation == ClipboardOperation.MOVE
-
-                    try {
-                        if (srcFile.parentFile?.canonicalFile == destDir.canonicalFile) {
-                            successCount++
-                            continue
-                        }
-                        if (srcFile.isDirectory) {
-                            if (isMove) {
-                                if (moveDirectoryRecursive(srcFile, destFile)) successCount++ else failCount++
-                            } else {
-                                if (copyDirectoryRecursive(srcFile, destFile)) successCount++ else failCount++
-                            }
-                        } else {
-                            if (isMove) {
-                                // renameTo fails across filesystems (e.g. home → /sdcard); fall back to copy+delete
-                                if (srcFile.renameTo(destFile) || (copyFile(srcFile, destFile) && srcFile.delete())) successCount++ else failCount++
-                            } else {
-                                if (copyFile(srcFile, destFile)) successCount++ else failCount++
-                            }
-                        }
-                    } catch (e: Exception) {
-                        failCount++
-                    }
-                    if (lastError == null && failCount > 0) {
-                        lastError = failureReason(srcFile, destFile)
-                    }
-                }
-            }
-
-            onRefresh()
-
-            val action = if (operation == ClipboardOperation.MOVE) "Moved" else "Copied"
-            Toast.makeText(context, "$action $successCount item(s)" + if (failCount > 0) " ($failCount failed${lastError?.let { ": $it" } ?: ""})" else "", if (failCount > 0) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
-
+        transferItemsToDir(itemsToPaste, destDir, operation == ClipboardOperation.MOVE) { _, failCount ->
             if (failCount == 0 &&
                 clipboardState.pendingOperation == operation &&
                 clipboardState.selectedItems == itemsToPaste
@@ -554,23 +589,43 @@ private fun FileBrowserScreen(
     // Multi-select batch operations
     fun copySelectedToClipboard() {
         clipboardState = FileClipboardState(ClipboardOperation.COPY, selectedFiles.toList())
-        selectedFiles.clear()
+        selectedFiles = emptySet()
         isMultiSelectMode = false
     }
 
     fun moveSelectedToClipboard() {
         clipboardState = FileClipboardState(ClipboardOperation.MOVE, selectedFiles.toList())
-        selectedFiles.clear()
+        selectedFiles = emptySet()
         isMultiSelectMode = false
     }
 
+    fun copySelectedPaths() {
+        if (selectedFiles.isEmpty()) return
+        val paths = selectedFiles.joinToString("\n") { it.absolutePath }
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.setPrimaryClip(ClipData.newPlainText("Paths", paths))
+        Toast.makeText(context, "Copied ${selectedFiles.size} path(s)", Toast.LENGTH_SHORT).show()
+    }
+
+    fun sendSelectedToDownloads(isMove: Boolean) {
+        val items = selectedFiles.toList()
+        if (items.isEmpty()) return
+        transferItemsToDir(items, downloadsDir, isMove) { _, failCount ->
+            if (failCount == 0) {
+                selectedFiles = emptySet()
+                isMultiSelectMode = false
+            }
+        }
+    }
+
     fun deleteSelectedFiles() {
-        val scope = coroutineScope
-        scope.launch {
+        val targets = selectedFiles.toList()
+        if (targets.isEmpty()) return
+        coroutineScope.launch {
             var successCount = 0
             var failCount = 0
             withContext(Dispatchers.IO) {
-                for (file in selectedFiles) {
+                for (file in targets) {
                     try {
                         if (deleteRecursive(file)) successCount++ else failCount++
                     } catch (e: Exception) {
@@ -578,7 +633,7 @@ private fun FileBrowserScreen(
                     }
                 }
             }
-            selectedFiles.clear()
+            selectedFiles = emptySet()
             isMultiSelectMode = false
             onRefresh()
             Toast.makeText(context, "Deleted $successCount item(s)" + if (failCount > 0) " ($failCount failed)" else "", Toast.LENGTH_SHORT).show()
@@ -600,8 +655,7 @@ private fun FileBrowserScreen(
     }
 
     fun selectAllFiles() {
-        selectedFiles.clear()
-        selectedFiles.addAll(displayedFiles)
+        selectedFiles = displayedFiles.toSet()
     }
 
     BackHandler {
@@ -720,7 +774,7 @@ private fun FileBrowserScreen(
                             colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Transparent),
                             title = { Text("File Manager") },
                             navigationIcon = {
-                                IconButton(onClick = { navigateUpOrExit() }) {
+                                IconButton(onClick = { onExit() }) {
                                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                                 }
                             },
@@ -757,21 +811,32 @@ private fun FileBrowserScreen(
                         ) {
                             DropdownMenuItem(
                                 text = { Text("New File") },
-                                onClick = { overflowOpen = false; newFileDialog = true }
+                                onClick = { overflowOpen = false; newFileTargetDir = currentDir }
                             )
                             MenuItemDivider()
                             DropdownMenuItem(
                                 text = { Text("New Folder") },
-                                onClick = { overflowOpen = false; newFolderDialog = true }
+                                onClick = { overflowOpen = false; newFolderTargetDir = currentDir }
                             )
                             MenuItemDivider()
                             DropdownMenuItem(
-                                text = { Text(if (showHidden) "Hide Hidden Files" else "Show Hidden Files") },
+                                text = { Text("Import Files") },
                                 onClick = {
                                     overflowOpen = false
-                                    val newVal = !showHidden
-                                    showHidden = newVal
-                                    prefs.edit().putBoolean(PREF_KEY_SHOW_HIDDEN, newVal).apply()
+                                    importFilesLauncher.launch(arrayOf("*/*"))
+                                }
+                            )
+                            MenuItemDivider()
+                            DropdownMenuItem(
+                                text = { Text(if (isMultiSelectMode) "Exit Multi-Select" else "Select Multiple") },
+                                onClick = {
+                                    overflowOpen = false
+                                    if (isMultiSelectMode) {
+                                        isMultiSelectMode = false
+                                        selectedFiles = emptySet()
+                                    } else {
+                                        isMultiSelectMode = true
+                                    }
                                 }
                             )
                         }
@@ -793,11 +858,14 @@ private fun FileBrowserScreen(
                     selectedCount = selectedFiles.size,
                     onCopy = { copySelectedToClipboard() },
                     onMove = { moveSelectedToClipboard() },
+                    onCopyToDownloads = { sendSelectedToDownloads(isMove = false) },
+                    onMoveToDownloads = { sendSelectedToDownloads(isMove = true) },
+                    onCopyPaths = { copySelectedPaths() },
                     onDelete = { deleteSelectedFiles() },
                     onCompress = { compressSelectedFiles() },
                     onSelectAll = { selectAllFiles() },
-                    onDeselectAll = { selectedFiles.clear() },
-                    onExit = { isMultiSelectMode = false; selectedFiles.clear() }
+                    onDeselectAll = { selectedFiles = emptySet() },
+                    onExit = { isMultiSelectMode = false; selectedFiles = emptySet() }
                 )
             }
         },
@@ -846,6 +914,24 @@ private fun FileBrowserScreen(
                     icon = Icons.Filled.Settings,
                     isSelected = currentDir.absolutePath.startsWith(prefixEtcDir.absolutePath),
                     onClick = { navigateToRoot(prefixEtcDir) }
+                )
+                customShortcuts.forEach { shortcut ->
+                    StorageChip(
+                        label = shortcut.label,
+                        icon = Icons.Filled.Folder,
+                        isSelected = currentDir.absolutePath == shortcut.path,
+                        onClick = { navigateToRoot(File(shortcut.path)) },
+                        onLongClick = { shortcutPendingRemove = shortcut }
+                    )
+                }
+                StorageChip(
+                    label = "Pin Folder",
+                    icon = Icons.Filled.Add,
+                    isSelected = false,
+                    onClick = {
+                        pinShortcutLabel = currentDir.name.ifBlank { "Folder" }
+                        showPinShortcutDialog = true
+                    }
                 )
             }
 
@@ -897,22 +983,70 @@ private fun FileBrowserScreen(
                 }
             }
 
-            // Path navigation row with interactive breadcrumbs
+            // Path navigation row with Back / Forward / Up + interactive breadcrumbs
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Breadcrumbs(
-                    currentDir = currentDir,
-                    homeDir = homeDir,
-                    sdcardDir = sdcardDir,
-                    prefixDir = prefixDir,
-                    prefixEtcDir = prefixEtcDir,
-                    onNavigate = { dir ->
-                        currentDir = dir
-                        closeSearch()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = { if (navigateBackHistory()) closeSearch() },
+                        enabled = backHistory.isNotEmpty(),
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back folder",
+                            modifier = Modifier.size(18.dp),
+                            tint = if (backHistory.isNotEmpty()) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                        )
                     }
-                )
+                    IconButton(
+                        onClick = { if (navigateForwardHistory()) closeSearch() },
+                        enabled = forwardHistory.isNotEmpty(),
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowForward,
+                            contentDescription = "Forward folder",
+                            modifier = Modifier.size(18.dp),
+                            tint = if (forwardHistory.isNotEmpty()) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                        )
+                    }
+                    IconButton(
+                        onClick = {
+                            currentDir.parentFile?.takeIf { it.exists() && it.canRead() }?.let {
+                                openDir(it)
+                                closeSearch()
+                            }
+                        },
+                        enabled = canGoUpDir(),
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            Icons.Filled.ArrowUpward,
+                            contentDescription = "Up folder",
+                            modifier = Modifier.size(18.dp),
+                            tint = if (canGoUpDir()) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                        )
+                    }
+                    Box(modifier = Modifier.weight(1f)) {
+                        Breadcrumbs(
+                            currentDir = currentDir,
+                            homeDir = homeDir,
+                            sdcardDir = sdcardDir,
+                            prefixDir = prefixDir,
+                            prefixEtcDir = prefixEtcDir,
+                            onNavigate = { dir ->
+                                openDir(dir)
+                                closeSearch()
+                            }
+                        )
+                    }
+                }
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
@@ -981,9 +1115,9 @@ private fun FileBrowserScreen(
                             file = file,
                             onClick = {
                                 if (isMultiSelectMode) {
-                                    if (isSelected) selectedFiles.remove(file) else selectedFiles.add(file)
+                                    selectedFiles = if (isSelected) selectedFiles - file else selectedFiles + file
                                 } else if (file.isDirectory) {
-                                    currentDir = file
+                                    openDir(file)
                                     closeSearch()
                                 } else {
                                     onOpenFile(file)
@@ -993,13 +1127,13 @@ private fun FileBrowserScreen(
                                 if (!isMultiSelectMode) {
                                     optionsFile = file
                                 } else {
-                                    if (isSelected) selectedFiles.remove(file) else selectedFiles.add(file)
+                                    selectedFiles = if (isSelected) selectedFiles - file else selectedFiles + file
                                 }
                             },
                             isMultiSelectMode = isMultiSelectMode,
                             isSelected = isSelected,
                             onSelectionChange = { selected ->
-                                if (selected) selectedFiles.add(file) else selectedFiles.remove(file)
+                                selectedFiles = if (selected) selectedFiles + file else selectedFiles - file
                             }
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f))
@@ -1024,28 +1158,36 @@ private fun FileBrowserScreen(
         )
         val actions = buildList {
             add(ContextAction("Open", Icons.AutoMirrored.Filled.OpenInNew))
+            if (!isDir) {
+                add(ContextAction("Open Externally", Icons.AutoMirrored.Filled.OpenInNew))
+            } else {
+                add(ContextAction("New File Here", Icons.AutoMirrored.Filled.NoteAdd))
+                add(ContextAction("New Folder Here", Icons.Filled.CreateNewFolder))
+            }
             add(ContextAction("Share", Icons.Filled.Share))
             add(ContextAction("Copy path", Icons.Filled.Link))
             add(ContextAction("Rename", Icons.Filled.Edit))
             add(ContextAction("Properties", Icons.Filled.Info))
-            if (isDir) add(ContextAction("Open Terminal Here", Icons.Filled.Terminal, dividerBefore = true))
+            add(ContextAction("Open Terminal Here", Icons.Filled.Terminal, dividerBefore = true))
             if (isDir) {
                 add(ContextAction("cd to this folder", Icons.Filled.Terminal))
             } else {
                 add(ContextAction("cd to this file path", Icons.Filled.Terminal))
             }
             if (isArchive) {
-                add(ContextAction("Extract Here", Icons.Filled.Unarchive, dividerBefore = !isDir))
+                add(ContextAction("Extract Here", Icons.Filled.Unarchive))
                 add(ContextAction("Extract to Folder…", Icons.Filled.FolderOpen))
             }
-            if (isImage) add(ContextAction("Set as Wallpaper", Icons.Filled.Wallpaper, dividerBefore = !isDir && !isArchive))
-            if (isApk) add(ContextAction("Install APK", Icons.Filled.Android, dividerBefore = !isDir && !isArchive && !isImage))
+            if (isImage) add(ContextAction("Set as Wallpaper", Icons.Filled.Wallpaper))
+            if (isApk) add(ContextAction("Install APK", Icons.Filled.Android))
             if (isDeb) add(ContextAction("Install DEB (pkg)", Icons.Filled.Android))
             if (clipboardState.pendingOperation != null && clipboardState.selectedItems.isNotEmpty()) {
                 add(ContextAction("Paste Here", Icons.Filled.ContentPaste, dividerBefore = true))
             }
             add(ContextAction("Copy", Icons.Filled.ContentCopy))
             add(ContextAction("Move", Icons.AutoMirrored.Filled.DriveFileMove))
+            add(ContextAction("Copy to Downloads", Icons.Filled.Download))
+            add(ContextAction("Move to Downloads", Icons.Filled.Download))
             add(ContextAction("Delete", Icons.Filled.Delete, dividerBefore = true))
         }
         AlertDialog(
@@ -1073,17 +1215,24 @@ private fun FileBrowserScreen(
                                 optionsFile = null
                                 when (action.label) {
                                     "Open" -> onOpenFile(file)
-                                    "Share" -> shareFile(context, file)
+                                    "Open Externally" -> if (!openExternalEditor(context, file)) {
+                                        Toast.makeText(context, "No external app found to open ${file.name}", Toast.LENGTH_SHORT).show()
+                                    }
+                                    "New File Here" -> newFileTargetDir = file
+                                    "New Folder Here" -> newFolderTargetDir = file
+                                    "Share" -> shareFileEntry(context, file)
                                     "Copy path" -> copyPath(context, file)
                                     "Copy" -> clipboardState = FileClipboardState(ClipboardOperation.COPY, listOf(file))
                                     "Move" -> clipboardState = FileClipboardState(ClipboardOperation.MOVE, listOf(file))
-                                    "Paste Here" -> pasteFiles(currentDir)
+                                    "Copy to Downloads" -> transferItemsToDir(listOf(file), downloadsDir, isMove = false)
+                                    "Move to Downloads" -> transferItemsToDir(listOf(file), downloadsDir, isMove = true)
+                                    "Paste Here" -> pasteFiles(if (isDir) file else file.parentFile ?: currentDir)
                                     "Rename" -> {
                                         renameFile = file
                                         renameText = file.name
                                     }
                                     "Properties" -> propertiesFile = file
-                                    "Open Terminal Here" -> openTerminalHere(context, file)
+                                    "Open Terminal Here" -> openTerminalHere(context, if (isDir) file else file.parentFile ?: currentDir)
                                     "cd to this folder" -> cdTerminalTo(context, file.absolutePath)
                                     "cd to this file path" -> file.parentFile?.let { cdTerminalTo(context, it.absolutePath) }
                                     "Extract Here" -> extractArchiveHere(file, currentDir)
@@ -1136,14 +1285,14 @@ private fun FileBrowserScreen(
     }
 
     // --- New file ---
-    if (newFileDialog) {
+    newFileTargetDir?.let { targetDir ->
         NameEntryDialog(
             title = "New File",
             hint = "filename.txt",
-            onDismiss = { newFileDialog = false },
+            onDismiss = { newFileTargetDir = null },
             onConfirm = { name ->
-                newFileDialog = false
-                val f = File(currentDir, name)
+                newFileTargetDir = null
+                val f = File(targetDir, name)
                 try {
                     if (f.createNewFile()) onRefresh()
                     else Toast.makeText(context, "File already exists", Toast.LENGTH_SHORT).show()
@@ -1155,14 +1304,14 @@ private fun FileBrowserScreen(
     }
 
     // --- New folder ---
-    if (newFolderDialog) {
+    newFolderTargetDir?.let { targetDir ->
         NameEntryDialog(
             title = "New Folder",
             hint = "folder-name",
-            onDismiss = { newFolderDialog = false },
+            onDismiss = { newFolderTargetDir = null },
             onConfirm = { name ->
-                newFolderDialog = false
-                val f = File(currentDir, name)
+                newFolderTargetDir = null
+                val f = File(targetDir, name)
                 if (f.mkdir()) onRefresh()
                 else Toast.makeText(context, "Could not create folder", Toast.LENGTH_SHORT).show()
             },
@@ -1238,7 +1387,7 @@ private fun FileBrowserScreen(
                             }
                         }
                         if (success) {
-                            selectedFiles.clear()
+                            selectedFiles = emptySet()
                             isMultiSelectMode = false
                             onRefresh()
                         }
@@ -1250,6 +1399,57 @@ private fun FileBrowserScreen(
     }
 
     // --- Sort & Organize dialog ---
+    if (showPinShortcutDialog) {
+        AlertDialog(
+            onDismissRequest = { showPinShortcutDialog = false },
+            title = { Text("Pin Folder Shortcut") },
+            text = {
+                OutlinedTextField(
+                    value = pinShortcutLabel,
+                    onValueChange = { pinShortcutLabel = it },
+                    label = { Text("Shortcut name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = pinShortcutLabel.isNotBlank(),
+                    onClick = {
+                        val entry = FolderShortcut(pinShortcutLabel.trim(), currentDir.absolutePath)
+                        val updated = (customShortcuts.filterNot { it.path == entry.path } + entry)
+                        customShortcuts = updated
+                        saveCustomShortcuts(prefs, updated)
+                        showPinShortcutDialog = false
+                        Toast.makeText(context, "Pinned ${entry.label}", Toast.LENGTH_SHORT).show()
+                    }
+                ) { Text("Pin") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPinShortcutDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    shortcutPendingRemove?.let { target ->
+        AlertDialog(
+            onDismissRequest = { shortcutPendingRemove = null },
+            title = { Text("Remove Shortcut") },
+            text = { Text("Remove \"${target.label}\" from quick shortcuts?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val updated = customShortcuts.filterNot { it.path == target.path }
+                    customShortcuts = updated
+                    saveCustomShortcuts(prefs, updated)
+                    shortcutPendingRemove = null
+                }) { Text("Remove") }
+            },
+            dismissButton = {
+                TextButton(onClick = { shortcutPendingRemove = null }) { Text("Cancel") }
+            }
+        )
+    }
+
     if (sortDialogOpen) {
         AlertDialog(
             onDismissRequest = { sortDialogOpen = false },
@@ -1597,7 +1797,7 @@ private fun MarkdownViewer(
                             )
                         }
                     } else {
-                        IconButton(onClick = { shareFile(context, file) }) {
+                        IconButton(onClick = { shareFileEntry(context, file) }) {
                             Icon(Icons.Filled.Share, contentDescription = "Share")
                         }
                     }
@@ -1860,7 +2060,7 @@ private fun ImageViewer(file: File, onClose: () -> Unit) {
                     }
                 },
                 actions = {
-                    IconButton(onClick = { shareFile(context, file) }) {
+                    IconButton(onClick = { shareFileEntry(context, file) }) {
                         Icon(Icons.Filled.Share, contentDescription = "Share")
                     }
                 }
@@ -2002,7 +2202,7 @@ private fun TextEditorView(
                         MenuItemDivider()
                         DropdownMenuItem(
                             text = { Text("Share file") },
-                            onClick = { overflowOpen = false; shareFile(context, file) }
+                            onClick = { overflowOpen = false; shareFileEntry(context, file) }
                         )
                         DropdownMenuItem(
                             text = { Text("Copy path") },
@@ -2604,6 +2804,9 @@ private fun MultiSelectActionBar(
     selectedCount: Int,
     onCopy: () -> Unit,
     onMove: () -> Unit,
+    onCopyToDownloads: () -> Unit,
+    onMoveToDownloads: () -> Unit,
+    onCopyPaths: () -> Unit,
     onDelete: () -> Unit,
     onCompress: () -> Unit,
     onSelectAll: () -> Unit,
@@ -2634,15 +2837,23 @@ private fun MultiSelectActionBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(top = 8.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedButton(onClick = onSelectAll) { Text("Select All") }
                 OutlinedButton(onClick = onDeselectAll) { Text("Deselect All") }
-                Button(onClick = onCopy) { Text("Copy") }
-                Button(onClick = onMove) { Text("Move") }
-                Button(onClick = onDelete, colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.errorContainer)) { Text("Delete") }
-                Button(onClick = onCompress) { Text("Compress") }
+                Button(onClick = onCopyToDownloads, enabled = selectedCount > 0) { Text("Copy to Downloads") }
+                Button(onClick = onMoveToDownloads, enabled = selectedCount > 0) { Text("Move to Downloads") }
+                Button(onClick = onCopyPaths, enabled = selectedCount > 0) { Text("Copy Paths") }
+                Button(onClick = onCopy, enabled = selectedCount > 0) { Text("Copy") }
+                Button(onClick = onMove, enabled = selectedCount > 0) { Text("Move") }
+                Button(onClick = onCompress, enabled = selectedCount > 0) { Text("Compress") }
+                Button(
+                    onClick = onDelete,
+                    enabled = selectedCount > 0,
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.errorContainer)
+                ) { Text("Delete") }
             }
         }
     }
@@ -2650,7 +2861,7 @@ private fun MultiSelectActionBar(
 
 // Properties dialog with metadata and permissions editor
 @Composable
-private fun PropertiesDialog(
+internal fun PropertiesDialog(
     file: File,
     onDismiss: () -> Unit,
     onRefresh: () -> Unit
@@ -3517,12 +3728,14 @@ fun ArchiveCompressDialog(
     )
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun StorageChip(
     label: String,
     icon: ImageVector,
     isSelected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null
 ) {
     Surface(
         shape = RoundedCornerShape(20.dp),
@@ -3534,7 +3747,11 @@ private fun StorageChip(
         modifier = Modifier
             .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(20.dp))
-            .clickable(role = Role.Button, onClick = onClick)
+            .combinedClickable(
+                role = Role.Button,
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -3576,7 +3793,7 @@ private fun openWithSystem(context: Context, file: File) {
     }
 }
 
-private fun shareFile(context: Context, file: File) {
+internal fun shareFileEntry(context: Context, file: File) {
     try {
         val uri: Uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
         val intent = Intent(Intent.ACTION_SEND).apply {
@@ -3620,7 +3837,7 @@ private fun cdTerminalTo(context: Context, path: String) {
 }
 
 // Install APK via system package installer
-private fun installApk(context: Context, file: File) {
+internal fun installApk(context: Context, file: File) {
     try {
         val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
         val intent = Intent(Intent.ACTION_VIEW).apply {
@@ -3636,7 +3853,7 @@ private fun installApk(context: Context, file: File) {
 }
 
 // Install DEB via pkg/dpkg in Termux terminal
-private fun installDeb(context: Context, file: File) {
+internal fun installDeb(context: Context, file: File) {
     val intent = Intent(context, TermuxActivity::class.java).apply {
         action = Intent.ACTION_VIEW
         putExtra("OPEN_FILE_PATH", file.absolutePath)
@@ -3650,7 +3867,7 @@ private fun installDeb(context: Context, file: File) {
 }
 
 // Set image as wallpaper/background
-private suspend fun setWallpaperFromFile(context: Context, file: File) {
+internal suspend fun setWallpaperFromFile(context: Context, file: File) {
     // Resolve symlinks to get the actual file
     val resolvedFile = try {
         file.canonicalFile
@@ -3674,6 +3891,58 @@ private suspend fun setWallpaperFromFile(context: Context, file: File) {
         bitmap.recycle()
         Toast.makeText(context, "Failed to save wallpaper", Toast.LENGTH_SHORT).show()
     }
+}
+
+internal suspend fun transferFileItemsToDir(
+    context: Context,
+    itemsToTransfer: List<File>,
+    destDir: File,
+    isMove: Boolean,
+    failureDisplayPath: (String) -> String = { it }
+): Triple<Int, Int, String?> {
+    var successCount = 0
+    var failCount = 0
+    var lastError: String? = null
+
+    fun failureReason(srcFile: File): String = when {
+        !srcFile.exists() -> "${srcFile.name} no longer exists"
+        !PermissionUtils.checkStoragePermission(context, PermissionUtils.isLegacyExternalStoragePossible(context)) ->
+            "Grant storage permission in Settings, then retry"
+        !destDir.canWrite() -> "Cannot write to ${failureDisplayPath(destDir.absolutePath)}"
+        else -> "Failed to ${if (isMove) "move" else "copy"} ${srcFile.name}"
+    }
+
+    withContext(Dispatchers.IO) {
+        if (!destDir.exists()) destDir.mkdirs()
+        for (srcFile in itemsToTransfer) {
+            val destFile = File(destDir, srcFile.name)
+            try {
+                if (srcFile.parentFile?.canonicalFile == destDir.canonicalFile) {
+                    successCount++
+                    continue
+                }
+                if (srcFile.isDirectory) {
+                    if (isMove) {
+                        if (moveDirectoryRecursive(srcFile, destFile)) successCount++ else failCount++
+                    } else {
+                        if (copyDirectoryRecursive(srcFile, destFile)) successCount++ else failCount++
+                    }
+                } else {
+                    if (isMove) {
+                        if (srcFile.renameTo(destFile) || (copyFile(srcFile, destFile) && srcFile.delete())) successCount++ else failCount++
+                    } else {
+                        if (copyFile(srcFile, destFile)) successCount++ else failCount++
+                    }
+                }
+            } catch (e: Exception) {
+                failCount++
+            }
+            if (lastError == null && failCount > 0) {
+                lastError = failureReason(srcFile)
+            }
+        }
+    }
+    return Triple(successCount, failCount, lastError)
 }
 
 // Copy file helper (preserves symlinks)
@@ -3741,4 +4010,74 @@ private fun moveDirectoryRecursive(src: File, dest: File): Boolean {
     } catch (e: Exception) {
         false
     }
+}
+
+private const val PREF_KEY_CUSTOM_SHORTCUTS = "custom_folder_shortcuts"
+
+private data class FolderShortcut(val label: String, val path: String)
+
+private fun loadCustomShortcuts(prefs: android.content.SharedPreferences): List<FolderShortcut> {
+    val raw = prefs.getString(PREF_KEY_CUSTOM_SHORTCUTS, null) ?: return emptyList()
+    return try {
+        val arr = org.json.JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val label = obj.optString("label", "").trim()
+                val path = obj.optString("path", "").trim()
+                if (label.isNotEmpty() && path.isNotEmpty()) {
+                    add(FolderShortcut(label, path))
+                }
+            }
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun saveCustomShortcuts(prefs: android.content.SharedPreferences, list: List<FolderShortcut>) {
+    val arr = org.json.JSONArray()
+    list.forEach {
+        arr.put(org.json.JSONObject().apply {
+            put("label", it.label)
+            put("path", it.path)
+        })
+    }
+    prefs.edit().putString(PREF_KEY_CUSTOM_SHORTCUTS, arr.toString()).apply()
+}
+
+private fun importUrisToDirectory(context: Context, uris: List<Uri>, destDir: File): Int {
+    if (!destDir.exists()) destDir.mkdirs()
+    var count = 0
+    for (uri in uris) {
+        try {
+            var name: String? = null
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) name = cursor.getString(idx)
+                }
+            }
+            val safeName = (name?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                ?: "imported_${System.currentTimeMillis()}")
+            var target = File(destDir, safeName)
+            if (target.exists()) {
+                val base = target.nameWithoutExtension
+                val ext = target.extension
+                var suffix = 1
+                while (target.exists()) {
+                    val nextName = if (ext.isNotEmpty()) "${base}_$suffix.$ext" else "${base}_$suffix"
+                    target = File(destDir, nextName)
+                    suffix++
+                }
+            }
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+            if (target.exists()) count++
+        } catch (_: Exception) {}
+    }
+    return count
 }

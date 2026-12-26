@@ -320,25 +320,21 @@ class TermuxSessionNavigationUiTest {
             .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Terminal tab, Processing"))
 
         composeRule.onNodeWithContentDescription("New tab").performClick()
-        composeRule.onNodeWithText("Localhost Servers").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("New Terminal Tab").assertIsDisplayed().performClick()
 
         composeRule.onNodeWithContentDescription("New tab").performClick()
-        composeRule.onNodeWithText("Files").assertIsDisplayed().performClick()
-
-        composeRule.onNodeWithContentDescription("New tab").performClick()
-        composeRule.onNodeWithText("Upload / Paste Image").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("New Dev Browser Tab").assertIsDisplayed().performClick()
 
         composeRule.runOnIdle {
-            assertEquals(1, callbacks.localhostCalls)
-            assertEquals(1, callbacks.fileManagerCalls)
-            assertEquals(1, callbacks.uploadImageCalls)
+            assertEquals(1, callbacks.newTerminalTabCalls)
+            assertEquals(1, callbacks.newBrowserTabCalls)
         }
 
         composeRule.onNodeWithContentDescription("New tab").performClick()
-        composeRule.onNodeWithText("Localhost Servers").assertIsDisplayed()
+        composeRule.onNodeWithText("New Terminal Tab").assertIsDisplayed()
         composeRule.runOnIdle { controller.setVisibleModes(topVisible = false, statusVisible = true) }
         composeRule.onNodeWithContentDescription("New tab").assertDoesNotExist()
-        composeRule.onNodeWithText("Localhost Servers").assertDoesNotExist()
+        composeRule.onNodeWithText("New Terminal Tab").assertDoesNotExist()
         composeRule.onNodeWithText("Term").assertIsDisplayed()
     }
 

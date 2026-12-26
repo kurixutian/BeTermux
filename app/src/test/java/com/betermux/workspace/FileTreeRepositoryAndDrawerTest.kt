@@ -11,7 +11,9 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTextReplacement
 import com.betermux.compose.BeTermuxComposeTheme
 import com.termux.app.activities.openExternalEditor
 import kotlinx.coroutines.runBlocking
@@ -224,32 +226,65 @@ class FileTreeRepositoryAndDrawerTest {
         }
         composeRule.onNodeWithText("Main.kt").assertIsDisplayed()
 
-        // Menu on editable .kt file shows "Edit / View", "Open Externally", "Copy Path", "Open Terminal Here", "Delete"
+        // Menu on editable .kt file shows all shared options
         composeRule.onNodeWithTag("file_tree_menu_${ktFile.absolutePath}").performClick()
         composeRule.onNodeWithText("Edit / View").assertIsDisplayed()
         composeRule.onNodeWithText("Open Externally").assertIsDisplayed()
-        composeRule.onNodeWithText("Copy Path").performClick()
+        composeRule.onNodeWithText("Share").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Rename").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Properties").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("cd to this file path").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Copy").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Move").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Copy to Downloads").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Move to Downloads").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Copy Path").performScrollTo().performClick()
         assertEquals(listOf(ktFile.absolutePath), copiedPaths)
 
         // Open Terminal Here on ktFile passes its parent directory (srcDir)
         composeRule.onNodeWithTag("file_tree_menu_${ktFile.absolutePath}").performClick()
-        composeRule.onNodeWithText("Open Terminal Here").performClick()
+        composeRule.onNodeWithText("Open Terminal Here").performScrollTo().performClick()
         assertEquals(listOf(srcDir.absolutePath), terminalDirs)
 
-        // Menu on view-only .png file shows "View" (not "Edit / View")
+        // cd to this folder on srcDir passes srcDir
+        composeRule.onNodeWithTag("file_tree_menu_${srcDir.absolutePath}").performClick()
+        composeRule.onNodeWithText("New File Here").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("New Folder Here").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("cd to this folder").performScrollTo().performClick()
+        assertEquals(listOf(srcDir.absolutePath, srcDir.absolutePath), terminalDirs)
+
+        // Copy ktFile and Paste Here into tempRoot via pngFile
+        composeRule.onNodeWithTag("file_tree_menu_${ktFile.absolutePath}").performClick()
+        composeRule.onNodeWithText("Copy").performScrollTo().performClick()
+        composeRule.onNodeWithTag("file_tree_menu_${pngFile.absolutePath}").performClick()
+        composeRule.onNodeWithText("Paste Here").performScrollTo().performClick()
+
+        // Rename stale.txt -> renamed.txt
+        composeRule.onNodeWithTag("file_tree_menu_${tempFile.absolutePath}").performClick()
+        composeRule.onNodeWithText("Rename").performScrollTo().performClick()
+        composeRule.onNodeWithTag("rename_entry_name_input").performTextReplacement("renamed.txt")
+        composeRule.onNodeWithTag("rename_entry_confirm").performClick()
+        composeRule.waitUntil(3_000) {
+            composeRule.onAllNodesWithText("renamed.txt").fetchSemanticsNodes().isNotEmpty()
+        }
+        val renamedFile = File(tempRoot, "renamed.txt")
+        assertTrue(renamedFile.exists())
+
+        // Menu on view-only .png file shows "View" (not "Edit / View") and "Set as Wallpaper"
         composeRule.onNodeWithTag("file_tree_menu_${pngFile.absolutePath}").performClick()
         composeRule.onNodeWithText("View").assertIsDisplayed()
+        composeRule.onNodeWithText("Set as Wallpaper").performScrollTo().assertIsDisplayed()
         assertTrue(composeRule.onAllNodesWithText("Edit / View").fetchSemanticsNodes().isEmpty())
-        composeRule.onNodeWithText("View").performClick()
+        composeRule.onNodeWithText("View").performScrollTo().performClick()
         assertEquals(listOf(pngFile.absolutePath), openedFiles)
 
-        // Delete file externally then tap Reload -> stale.txt disappears
-        assertTrue(tempFile.delete())
+        // Delete file externally then tap Reload -> renamed.txt disappears
+        assertTrue(renamedFile.delete())
         composeRule.onNodeWithTag("right_drawer_reload").performClick()
         composeRule.waitUntil(3_000) {
-            composeRule.onAllNodesWithText("stale.txt").fetchSemanticsNodes().isEmpty()
+            composeRule.onAllNodesWithText("renamed.txt").fetchSemanticsNodes().isEmpty()
         }
-        assertTrue(composeRule.onAllNodesWithText("stale.txt").fetchSemanticsNodes().isEmpty())
+        assertTrue(composeRule.onAllNodesWithText("renamed.txt").fetchSemanticsNodes().isEmpty())
     }
 
     @Test

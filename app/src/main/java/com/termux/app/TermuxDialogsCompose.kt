@@ -43,6 +43,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.betermux.compose.ComposeDialogHost
 import com.betermux.compose.MenuItemDivider
+import com.betermux.features.AntigravityQuotaDialog
 import com.betermux.theme.LocalWarpPalette
 
 /** Java-callable Compose dialog helpers for [TermuxActivity] and terminal clients. */
@@ -216,6 +217,22 @@ object TermuxDialogsCompose {
         ) { _ ->
             ProgressDialogContent(message = message)
         }
+
+    @JvmStatic
+    fun showAntigravityQuotaDialog(
+        activity: Activity,
+        onRunLoginInTerminal: Runnable,
+    ) {
+        ComposeDialogHost.show(activity) { dialog ->
+            AntigravityQuotaDialog(
+                onDismiss = { dialog.dismiss() },
+                onRunLoginInTerminal = {
+                    dialog.dismiss()
+                    onRunLoginInTerminal.run()
+                }
+            )
+        }
+    }
 }
 
 @Composable

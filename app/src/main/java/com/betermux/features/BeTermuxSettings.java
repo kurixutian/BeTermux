@@ -158,9 +158,14 @@ public class BeTermuxSettings {
     }
 
     public static void setLocalhostPort(Context ctx, String projectPath, int port) {
+        if (projectPath == null) return;
         try {
             org.json.JSONObject obj = new org.json.JSONObject(prefs(ctx).getString(KEY_LOCALHOST_PORTS, "{}"));
-            obj.put(projectPath, port);
+            if (port <= 0) {
+                obj.remove(projectPath);
+            } else {
+                obj.put(projectPath, port);
+            }
             prefs(ctx).edit().putString(KEY_LOCALHOST_PORTS, obj.toString()).apply();
         } catch (Exception ignored) { }
     }

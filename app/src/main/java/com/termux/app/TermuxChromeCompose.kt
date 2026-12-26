@@ -108,6 +108,7 @@ interface TermuxChromeCallbacks {
     fun onToggleAutocorrect()
     fun onTipsAndShortcuts()
     fun onOpenSettings()
+    fun onOpenAntigravityQuota() {}
     fun onNewTerminalTab()
     fun onSelectTab(item: ChromeTabItem)
     fun onCloseTab(item: ChromeTabItem)
@@ -272,6 +273,7 @@ internal fun TermuxTopChrome(
             onToggleAutocorrect = callbacks::onToggleAutocorrect,
             onTipsAndShortcuts = callbacks::onTipsAndShortcuts,
             onSettings = callbacks::onOpenSettings,
+            onOpenAntigravityQuota = callbacks::onOpenAntigravityQuota,
         )
         HorizontalDivider(thickness = 1.dp, color = palette.borderSubtle)
         if (showSessionTabs) {
@@ -341,6 +343,7 @@ internal fun TermuxStatusLine(
                         onToggleAutocorrect = callbacks::onToggleAutocorrect,
                         onTipsAndShortcuts = callbacks::onTipsAndShortcuts,
                         onSettings = callbacks::onOpenSettings,
+                        onOpenAntigravityQuota = callbacks::onOpenAntigravityQuota,
                     )
                     if (showDeckButton) {
                         IconButton(
@@ -675,9 +678,6 @@ private fun AddTabChip(callbacks: TermuxChromeCallbacks) {
                 items = listOf(
                     stringResource(R.string.menu_new_terminal_tab) to callbacks::onNewTerminalTab,
                     stringResource(R.string.menu_new_dev_browser_tab) to callbacks::onNewBrowserTab,
-                    stringResource(R.string.toolbar_localhost) to callbacks::onOpenLocalhost,
-                    stringResource(R.string.files_menu_description) to callbacks::onOpenFileManager,
-                    stringResource(R.string.menu_upload_image) to callbacks::onUploadImage,
                 ),
                 onDismiss = { menuExpanded = false },
             )

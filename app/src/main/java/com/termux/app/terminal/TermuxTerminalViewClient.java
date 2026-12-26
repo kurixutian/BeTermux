@@ -199,7 +199,9 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
 
         TerminalEmulator term = mActivity.getCurrentSession().getEmulator();
         if (!term.isMouseTrackingActive() && !e.isFromSource(InputDevice.SOURCE_MOUSE)) {
-            if (ViewUtils.isFloatingMultiWindow(mActivity) && mActivity.getPreferences().isSoftKeyboardEnabled()) {
+            boolean multiWindow = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && mActivity.isInMultiWindowMode())
+                || ViewUtils.isFloatingMultiWindow(mActivity);
+            if (multiWindow && mActivity.getPreferences().isSoftKeyboardEnabled()) {
                 KeyboardUtils.clearDisableSoftKeyboardFlags(mActivity);
             }
             if (!KeyboardUtils.areDisableSoftKeyboardFlagsSet(mActivity)) {
@@ -214,13 +216,18 @@ public class TermuxTerminalViewClient extends TermuxTerminalViewClientBase {
                 // Only rebind while the keyboard is CLOSED though: restarting the session while
                 // the user is typing tears down Gboard's live session and collapses the
                 // landscape keyboard.
-                boolean multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && mActivity.isInMultiWindowMode();
                 if (!hadFocus || (multiWindow && !mActivity.isImeVisible())) {
                     android.view.inputmethod.InputMethodManager imm =
                         (android.view.inputmethod.InputMethodManager) mActivity.getSystemService(Context.INPUT_METHOD_SERVICE);
                     if (imm != null) imm.restartInput(tv);
                 }
+                if (multiWindow && !mActivity.hasWindowFocus()) {
+                    mActivity.requestShowImeOnWindowFocus();
+                }
                 KeyboardUtils.showSoftKeyboard(mActivity, tv);
+                if (multiWindow) {
+                    tv.post(() -> KeyboardUtils.showSoftKeyboard(mActivity, tv));
+                }
             } else {
                 Logger.logVerbose(LOG_TAG, "Not showing soft keyboard onSingleTapUp since its disabled");
             }

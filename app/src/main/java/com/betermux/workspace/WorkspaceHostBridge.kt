@@ -107,7 +107,9 @@ class WorkspaceHostBridge(
                             sessionCount = wsSessions.size,
                             sleepState = effectiveSleepState,
                             isActive = ws.id == workspaceSnapshot.activeWorkspaceId,
-                            isDefault = ws.id == DEFAULT_WORKSPACE_ID
+                            isDefault = ws.id == DEFAULT_WORKSPACE_ID,
+                            progress = ws.progress,
+                            isFavorite = ws.isFavorite
                         )
                     }
                 } else {
@@ -146,6 +148,9 @@ class WorkspaceHostBridge(
                     onOpenSettings = {
                         activity.startActivity(Intent(activity, SettingsActivity::class.java))
                     },
+                    onOpenAntigravityQuota = {
+                        activity.openAntigravityQuotaDialog()
+                    },
                     onSelectWorkspace = { workspaceId ->
                         activity.switchToWorkspace(workspaceId)
                     },
@@ -155,8 +160,17 @@ class WorkspaceHostBridge(
                     onToggleSleepWorkspace = { workspaceId ->
                         activity.toggleWorkspaceSleep(workspaceId)
                     },
+                    onKillWorkspaceSessions = { workspaceId ->
+                        activity.killWorkspaceSessions(workspaceId)
+                    },
                     onRemoveWorkspace = { workspaceId, terminateSessions ->
                         activity.removeWorkspaceFromUi(workspaceId, terminateSessions)
+                    },
+                    onSetWorkspaceProgress = { workspaceId, progress ->
+                        WorkspaceManager.setWorkspaceProgress(workspaceId, progress)
+                    },
+                    onToggleWorkspaceFavorite = { workspaceId ->
+                        WorkspaceManager.toggleWorkspaceFavorite(workspaceId)
                     }
                 )
 
