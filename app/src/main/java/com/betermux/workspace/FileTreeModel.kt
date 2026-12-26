@@ -12,7 +12,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.util.UUID
 
 /**
  * Structured error categories for lazy project file-tree loading so the UI can
@@ -255,7 +258,7 @@ object FileTreeRepository {
         )
     }
 
-    private fun deleteRecursivelyNoFollow(file: File): Boolean {
+    internal fun deleteRecursivelyNoFollow(file: File): Boolean {
         if (isSymbolicLinkCompat(file)) {
             return file.delete()
         }
@@ -270,13 +273,20 @@ object FileTreeRepository {
         return if (file.exists()) file.delete() else true
     }
 
-    private fun validateEntryName(name: String): Result<String> {
+    /**
+     * Validates a single filesystem entry name, rejecting null bytes, blank strings,
+     * `.`, `..`, `/`, and `\`.
+     */
+    fun validateEntryName(name: String): Result<String> {
+        if (name.contains('\u0000')) {
+            return Result.failure(IllegalArgumentException("Name cannot contain null character"))
+        }
         val trimmed = name.trim()
         return when {
             trimmed.isEmpty() -> Result.failure(IllegalArgumentException("Name cannot be empty"))
             trimmed == "." || trimmed == ".." -> Result.failure(IllegalArgumentException("Invalid name: $trimmed"))
-            trimmed.contains('/') || trimmed.contains('\u0000') ->
-                Result.failure(IllegalArgumentException("Name cannot contain '/'"))
+            trimmed.contains('/') -> Result.failure(IllegalArgumentException("Name cannot contain '/'"))
+            trimmed.contains('\\') -> Result.failure(IllegalArgumentException("Name cannot contain '\\'"))
             else -> Result.success(trimmed)
         }
     }
@@ -399,4 +409,182 @@ internal fun collectAncestorCanonicalPaths(
 
     findTrail(nodes)
     return ancestors
+}
+
+/**
+ * Metadata for an entry temporarily moved into a soft-trash directory so Undo
+ * can restore exact original bytes, children, or symlinks without recreation.
+ */
+data class SoftTrashItem(
+    val id: String,
+    val originalPath: String,
+    val originalParent: File,
+    val name: String,
+    val trashedFile: File,
+    val isDirectory: Boolean,
+    val isSymlink: Boolean,
+    val deletedAtMillis: Long = System.currentTimeMillis()
+)
+
+/**
+ * Pure-JVM soft-trash manager backed by atomic same-filesystem moves into
+ * `<trashRoot>/<uuid>/<name>`. Never copies across filesystems and never
+ * silently overwrites existing files on restore.
+ */
+object SoftTrashManager {
+
+    /**
+     * Atomically moves [entry] into `[trashRoot]/<uuid>/<name>`, preserving
+     * regular files, directories, and symlinks (including broken symlinks).
+     * Returns `null` if the entry does not exist or cannot be moved atomically
+     * (e.g., cross-filesystem `EXDEV`), leaving [entry] untouched.
+     */
+    fun moveToTrash(entry: File, trashRoot: File): SoftTrashItem? {
+        val isSymlink = FileTreeRepository.isSymbolicLinkCompat(entry)
+        if (!isSymlink && !entry.exists()) return null
+
+        val parentDir = entry.parentFile ?: return null
+        val name = entry.name
+        if (FileTreeRepository.validateEntryName(name).isFailure) return null
+
+        // Refuse to move the trash root itself or any ancestor containing it.
+        val entryCanonical = FileTreeRepository.canonicalPathOrNull(entry)
+        val trashCanonical = FileTreeRepository.canonicalPathOrNull(trashRoot)
+        if (entryCanonical != null && trashCanonical != null &&
+            (trashCanonical == entryCanonical || trashCanonical.startsWith(entryCanonical + File.separator))
+        ) {
+            return null
+        }
+
+        if (!trashRoot.exists() && !trashRoot.mkdirs()) return null
+        if (!trashRoot.isDirectory) return null
+
+        val isDirectory = !isSymlink && entry.isDirectory
+        val id = UUID.randomUUID().toString()
+        val slotDir = File(trashRoot, id)
+        if (!slotDir.mkdirs()) return null
+
+        val trashedFile = File(slotDir, name)
+        val moved = moveAtomicallyNoFollow(entry, trashedFile)
+        if (!moved) {
+            slotDir.delete()
+            return null
+        }
+
+        return SoftTrashItem(
+            id = id,
+            originalPath = entry.absolutePath,
+            originalParent = parentDir,
+            name = name,
+            trashedFile = trashedFile,
+            isDirectory = isDirectory,
+            isSymlink = isSymlink
+        )
+    }
+
+    /**
+     * Moves [item] back to its original path. Fails cleanly without overwriting
+     * if a file, directory, or symlink already exists at the destination.
+     */
+    fun restoreFromTrash(item: SoftTrashItem): Result<File> {
+        val trashExists = FileTreeRepository.isSymbolicLinkCompat(item.trashedFile) || item.trashedFile.exists()
+        if (!trashExists) {
+            return Result.failure(IOException("Trash item no longer exists: ${item.name}"))
+        }
+
+        val dest = File(item.originalPath)
+        if (FileTreeRepository.isSymbolicLinkCompat(dest) || dest.exists()) {
+            return Result.failure(IOException("Cannot restore: '${item.name}' already exists"))
+        }
+
+        if (!item.originalParent.exists() && !item.originalParent.mkdirs()) {
+            return Result.failure(IOException("Cannot restore: parent directory does not exist"))
+        }
+        if (!item.originalParent.isDirectory) {
+            return Result.failure(IOException("Cannot restore: parent path is not a directory"))
+        }
+
+        val moved = moveAtomicallyNoFollow(item.trashedFile, dest)
+        if (!moved) {
+            return Result.failure(IOException("Failed to restore ${item.name}"))
+        }
+
+        // Remove the now-empty UUID slot directory if it matches the item id.
+        val slotDir = item.trashedFile.parentFile
+        if (slotDir != null && slotDir.name == item.id) {
+            slotDir.delete()
+        }
+        return Result.success(dest)
+    }
+
+    /**
+     * Permanently deletes [item] from trash using no-follow symlink deletion,
+     * then removes its empty UUID slot directory when safe.
+     */
+    fun purgeTrashItem(item: SoftTrashItem): Boolean {
+        val deleted = try {
+            FileTreeRepository.deleteRecursivelyNoFollow(item.trashedFile)
+        } catch (_: Exception) {
+            false
+        }
+        val slotDir = item.trashedFile.parentFile
+        if (deleted && slotDir != null && slotDir.name == item.id) {
+            slotDir.delete()
+        }
+        return deleted
+    }
+
+    /**
+     * Safely removes leftover slot entries inside [trashRoot] that are not in
+     * [activeIds] (and older than [maxAgeMillis], when positive). Uses no-follow
+     * deletion so symlinks inside stale entries never delete external targets.
+     */
+    fun cleanupStaleTrash(
+        trashRoot: File,
+        activeIds: Set<String> = emptySet(),
+        maxAgeMillis: Long = 0L,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Int {
+        if (!trashRoot.exists() || !trashRoot.isDirectory) return 0
+        val children = trashRoot.listFiles() ?: return 0
+        var removed = 0
+        for (slot in children) {
+            if (slot.name in activeIds) continue
+            if (maxAgeMillis > 0L && nowMillis - slot.lastModified() < maxAgeMillis) continue
+            val ok = try {
+                FileTreeRepository.deleteRecursivelyNoFollow(slot)
+            } catch (_: Exception) {
+                false
+            }
+            if (ok) removed += 1
+        }
+        return removed
+    }
+
+    private fun moveAtomicallyNoFollow(source: File, destination: File): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                moveAtomicallyNio(source, destination)
+            } else {
+                source.renameTo(destination)
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun moveAtomicallyNio(source: File, destination: File): Boolean = try {
+        Files.move(
+            source.toPath(),
+            destination.toPath(),
+            StandardCopyOption.ATOMIC_MOVE
+        )
+        true
+    } catch (_: FileAlreadyExistsException) {
+        false
+    } catch (_: Exception) {
+        // Do not fall back to copy+delete on cross-filesystem moves.
+        false
+    }
 }

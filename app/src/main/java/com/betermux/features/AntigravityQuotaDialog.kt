@@ -53,8 +53,21 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private fun formatPct(fraction: Double): String =
-    String.format(Locale.US, "%.2f%%", fraction.coerceIn(0.0, 1.0) * 100.0)
+private fun formatPct(fraction: Double): String {
+    val safe = if (fraction.isFinite()) fraction.coerceIn(0.0, 1.0) else 0.0
+    return String.format(Locale.US, "%.2f%%", safe * 100.0)
+}
+
+private fun formatLastUpdated(lastUpdatedMs: Long, nowMs: Long = System.currentTimeMillis()): String {
+    val ageMs = (nowMs - lastUpdatedMs).coerceAtLeast(0L)
+    val ageMin = ageMs / 60_000L
+    return when {
+        ageMs < 60_000L -> "Updated just now"
+        ageMin < 60L -> "Updated ${ageMin}m ago"
+        ageMin < 24L * 60L -> "Updated ${ageMin / 60L}h ago"
+        else -> "Updated ${ageMin / (24L * 60L)}d ago"
+    }
+}
 
 @Composable
 fun AntigravityQuotaDialog(
@@ -135,7 +148,7 @@ fun AntigravityQuotaDialog(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(
                             text = when {
@@ -149,8 +162,21 @@ fun AntigravityQuotaDialog(
                                 else -> palette.warning
                             },
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                        state.lastUpdatedMs?.let { updatedMs ->
+                            val isStale = (System.currentTimeMillis() - updatedMs) >= 10L * 60_000L
+                            Text(
+                                text = formatLastUpdated(updatedMs),
+                                color = if (isStale) palette.warning else palette.textMuted,
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                     state.errorMessage?.let { err ->
                         Text(

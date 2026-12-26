@@ -64,12 +64,14 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -104,11 +106,13 @@ import com.termux.app.activities.isArchiveFile
 import com.termux.app.activities.setWallpaperFromFile
 import com.termux.app.activities.shareFileEntry
 import com.termux.app.activities.transferFileItemsToDir
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 
 private enum class CreateEntryKind {
     FILE,
@@ -118,13 +122,6 @@ private enum class CreateEntryKind {
 private data class PendingCreateTarget(
     val parentDir: File,
     val kind: CreateEntryKind
-)
-
-private data class DeletedEntry(
-    val path: String,
-    val name: String,
-    val parentDir: File,
-    val isDirectory: Boolean
 )
 
 /**
@@ -164,7 +161,9 @@ fun RightFileDrawer(
     var propertiesTarget by remember { mutableStateOf<File?>(null) }
     var extractDialogFile by remember { mutableStateOf<File?>(null) }
     var clipboardState by remember { mutableStateOf(FileClipboardState()) }
-    var pendingUndo by remember { mutableStateOf<DeletedEntry?>(null) }
+    val trashRoot = remember(context) { File(context.cacheDir, "betermux-trash") }
+    var pendingUndo by remember { mutableStateOf<SoftTrashItem?>(null) }
+    val latestPendingUndo by rememberUpdatedState(pendingUndo)
     val downloadsDir = remember { File(Environment.getExternalStorageDirectory(), "Download") }
 
     fun showMessage(msg: String) {
@@ -253,11 +252,35 @@ fun RightFileDrawer(
         loadRootPreservingExpanded(expandedSnapshot)
     }
 
-    // Auto-dismiss the delete-undo overlay after ~4s unless the user taps Undo first.
+    // Clean up any stale trash leftovers from prior drawer sessions not held by pendingUndo.
+    LaunchedEffect(trashRoot) {
+        withContext(Dispatchers.IO) {
+            val activeIds = latestPendingUndo?.let { setOf(it.id) } ?: emptySet()
+            SoftTrashManager.cleanupStaleTrash(trashRoot, activeIds = activeIds)
+        }
+    }
+
+    // Purge any still-pending soft-trash item when the drawer leaves composition.
+    DisposableEffect(trashRoot) {
+        onDispose {
+            val itemToPurge = latestPendingUndo
+            if (itemToPurge != null) {
+                CoroutineScope(Dispatchers.IO).launch {
+                    SoftTrashManager.purgeTrashItem(itemToPurge)
+                }
+            }
+        }
+    }
+
+    // Auto-dismiss the delete-undo overlay after ~4s and purge the trashed item unless undone first.
     LaunchedEffect(pendingUndo) {
-        if (pendingUndo != null) {
-            delay(4000)
-            if (pendingUndo != null) pendingUndo = null
+        val current = pendingUndo ?: return@LaunchedEffect
+        delay(4000)
+        if (pendingUndo?.id == current.id) {
+            pendingUndo = null
+            withContext(Dispatchers.IO) {
+                SoftTrashManager.purgeTrashItem(current)
+            }
         }
     }
 
@@ -692,24 +715,24 @@ fun RightFileDrawer(
                 )
                 TextButton(
                     onClick = {
+                        val item = pendingUndo ?: return@TextButton
+                        if (item.id != deleted.id) return@TextButton
+                        pendingUndo = null
                         scope.launch {
-                            val result = when (deleted.isDirectory) {
-                                true -> FileTreeRepository.createDirectory(deleted.parentDir, deleted.name)
-                                false -> FileTreeRepository.createFile(deleted.parentDir, deleted.name)
+                            val result = withContext(Dispatchers.IO) {
+                                SoftTrashManager.restoreFromTrash(item)
                             }
                             if (result.isSuccess) {
-                                val parentPath = deleted.parentDir.absolutePath
+                                val parentPath = item.originalParent.absolutePath
                                 if (parentPath != rootPath) {
                                     rootNodes = updateTreeNode(rootNodes, parentPath) {
                                         it.copy(isExpanded = true)
                                     }
                                 }
-                                pendingUndo = null
                                 reloadNonce += 1
                             } else {
-                                val msg = result.exceptionOrNull()?.message ?: "Failed to restore ${deleted.name}"
-                                onShowMessage?.invoke(msg)
-                                pendingUndo = null
+                                val msg = result.exceptionOrNull()?.message ?: "Failed to restore ${item.name}"
+                                showMessage(msg)
                             }
                         }
                     },
@@ -747,14 +770,27 @@ fun RightFileDrawer(
     val renameTarget = pendingRename
     if (renameTarget != null) {
         var renameText by remember(renameTarget.path) { mutableStateOf(renameTarget.name) }
+        var renameError by remember(renameTarget.path) { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { pendingRename = null },
             title = { Text("Rename") },
             text = {
                 OutlinedTextField(
                     value = renameText,
-                    onValueChange = { renameText = it },
+                    onValueChange = {
+                        renameText = it
+                        if (renameError != null) renameError = null
+                    },
                     label = { Text("New name") },
+                    isError = renameError != null,
+                    supportingText = renameError?.let { msg ->
+                        {
+                            Text(
+                                text = msg,
+                                modifier = Modifier.testTag("rename_entry_error")
+                            )
+                        }
+                    },
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -764,22 +800,49 @@ fun RightFileDrawer(
             confirmButton = {
                 Button(
                     onClick = {
-                        val trimmed = renameText.trim()
-                        val src = File(renameTarget.path)
-                        if (trimmed.isNotEmpty() && trimmed != renameTarget.name) {
-                            val dest = File(src.parentFile, trimmed)
-                            try {
-                                if (src.renameTo(dest)) {
-                                    reloadNonce += 1
-                                    showMessage("Renamed to $trimmed")
-                                } else {
-                                    showMessage("Rename failed")
-                                }
-                            } catch (e: Exception) {
-                                showMessage("Error: ${e.message}")
-                            }
+                        val validated = FileTreeRepository.validateEntryName(renameText).getOrElse { err ->
+                            renameError = err.message ?: "Invalid name"
+                            return@Button
                         }
-                        pendingRename = null
+                        if (validated == renameTarget.name) {
+                            pendingRename = null
+                            return@Button
+                        }
+                        val src = File(renameTarget.path)
+                        val parentDir = src.parentFile
+                        if (parentDir == null) {
+                            renameError = "Cannot resolve parent directory"
+                            return@Button
+                        }
+                        val dest = File(parentDir, validated)
+                        scope.launch {
+                            val outcome = withContext(Dispatchers.IO) {
+                                if (FileTreeRepository.isSymbolicLinkCompat(dest) || dest.exists()) {
+                                    return@withContext Result.failure<Unit>(
+                                        IOException("Already exists: $validated")
+                                    )
+                                }
+                                try {
+                                    if (src.renameTo(dest)) {
+                                        Result.success(Unit)
+                                    } else {
+                                        Result.failure(IOException("Rename failed"))
+                                    }
+                                } catch (e: Exception) {
+                                    Result.failure(e)
+                                }
+                            }
+                            outcome.fold(
+                                onSuccess = {
+                                    reloadNonce += 1
+                                    showMessage("Renamed to $validated")
+                                    pendingRename = null
+                                },
+                                onFailure = { e ->
+                                    renameError = e.message ?: "Rename failed"
+                                }
+                            )
+                        }
                     },
                     modifier = Modifier.testTag("rename_entry_confirm")
                 ) { Text("Rename") }
@@ -821,21 +884,40 @@ fun RightFileDrawer(
             node = deleteTarget,
             onDismiss = { pendingDelete = null },
             onConfirm = {
-                val result = FileTreeRepository.deleteEntry(File(deleteTarget.path))
-                if (result.isSuccess) {
-                    pendingUndo = DeletedEntry(
-                        path = deleteTarget.path,
-                        name = deleteTarget.name,
-                        parentDir = File(deleteTarget.path).parentFile ?: File(rootPath),
-                        isDirectory = deleteTarget.isDirectory
-                    )
+                val targetFile = File(deleteTarget.path)
+                val previousUndo = pendingUndo
+                val trashed = withContext(Dispatchers.IO) {
+                    SoftTrashManager.moveToTrash(targetFile, trashRoot)
+                }
+                if (trashed != null) {
+                    if (previousUndo != null && previousUndo.id != trashed.id) {
+                        withContext(Dispatchers.IO) {
+                            SoftTrashManager.purgeTrashItem(previousUndo)
+                        }
+                    }
+                    pendingUndo = trashed
                     pendingDelete = null
                     reloadNonce += 1
+                    Result.success(Unit)
                 } else {
-                    val msg = result.exceptionOrNull()?.message ?: "Failed to delete ${deleteTarget.name}"
-                    onShowMessage?.invoke(msg)
+                    // Cross-filesystem or atomic move failed: never show a fake Undo.
+                    val permResult = FileTreeRepository.deleteEntry(targetFile)
+                    if (permResult.isSuccess) {
+                        if (previousUndo != null) {
+                            withContext(Dispatchers.IO) {
+                                SoftTrashManager.purgeTrashItem(previousUndo)
+                            }
+                        }
+                        pendingUndo = null
+                        pendingDelete = null
+                        reloadNonce += 1
+                        showMessage("Permanently deleted ${deleteTarget.name}")
+                    } else {
+                        val msg = permResult.exceptionOrNull()?.message ?: "Failed to delete ${deleteTarget.name}"
+                        showMessage(msg)
+                    }
+                    permResult
                 }
-                result
             }
         )
     }

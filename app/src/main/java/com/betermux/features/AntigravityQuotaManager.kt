@@ -23,10 +23,14 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.text.SimpleDateFormat
+import java.time.Instant
+import java.time.OffsetDateTime
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 data class AgyBucket(
@@ -76,6 +80,34 @@ internal data class BudgetComputationResult(
     val baselineUpdated: Boolean
 )
 
+private fun finiteFractionOrZero(raw: Double): Double =
+    if (raw.isFinite()) raw.coerceIn(0.0, 1.0) else 0.0
+
+internal fun parseIsoTimestampToEpochMillis(iso: String?): Long? {
+    val trimmed = iso?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return try {
+        OffsetDateTime.parse(trimmed).toInstant().toEpochMilli()
+    } catch (_: Exception) {
+        try {
+            Instant.parse(trimmed).toEpochMilli()
+        } catch (_: Exception) {
+            null
+        }
+    }
+}
+
+internal fun isSameQuotaCycle(storedResetTime: String?, currentResetTime: String?): Boolean {
+    val stored = storedResetTime?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+    val current = currentResetTime?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+    val storedMs = parseIsoTimestampToEpochMillis(stored)
+    val currentMs = parseIsoTimestampToEpochMillis(current)
+    return if (storedMs != null && currentMs != null) {
+        Instant.ofEpochMilli(storedMs).epochSecond == Instant.ofEpochMilli(currentMs).epochSecond
+    } else {
+        stored == current
+    }
+}
+
 internal fun parseAgyUsageJson(rawOutput: String): Result<List<AgyModelGroup>> {
     val jsonStart = rawOutput.indexOf('{')
     if (jsonStart < 0) {
@@ -109,7 +141,7 @@ internal fun parseAgyUsageJson(rawOutput: String): Result<List<AgyModelGroup>> {
                                     name = b.optString("name", ""),
                                     description = b.optString("description", ""),
                                     window = b.optString("window", ""),
-                                    remainingFraction = b.optDouble("remaining_fraction", 0.0).coerceIn(0.0, 1.0),
+                                    remainingFraction = finiteFractionOrZero(b.optDouble("remaining_fraction", 0.0)),
                                     resetTimeIso = b.optString("reset_time", "").takeIf { it.isNotBlank() },
                                     disabled = b.optBoolean("disabled", false)
                                 )
@@ -142,22 +174,24 @@ internal fun computeDailyBudget(
     storedDayStartRemaining: Double?
 ): BudgetComputationResult {
     val clampedDays = targetDays.coerceIn(1, 7)
+    val safeRemaining = finiteFractionOrZero(bucket.remainingFraction)
+    val safeStoredBaseline = storedDayStartRemaining?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)
     val sameDay = storedDateKey == todayKey
-    val sameCycle = storedCycleResetTime == null || bucket.resetTimeIso == null || storedCycleResetTime == bucket.resetTimeIso
-    val needsNewBaseline = !sameDay || !sameCycle || storedDayStartRemaining == null || bucket.remainingFraction > storedDayStartRemaining
+    val sameCycle = isSameQuotaCycle(storedCycleResetTime, bucket.resetTimeIso)
+    val needsNewBaseline = !sameDay || !sameCycle || safeStoredBaseline == null || safeRemaining > safeStoredBaseline
 
-    val dayStartRemaining = if (needsNewBaseline) bucket.remainingFraction else storedDayStartRemaining!!
+    val dayStartRemaining = if (needsNewBaseline) safeRemaining else safeStoredBaseline!!
     val dailyBudgetFraction = 1.0 / clampedDays.toDouble()
-    val usedTodayFraction = (dayStartRemaining - bucket.remainingFraction).coerceIn(0.0, 1.0)
+    val usedTodayFraction = (dayStartRemaining - safeRemaining).coerceIn(0.0, 1.0)
     val remainingTodayFraction = (dailyBudgetFraction - usedTodayFraction).coerceIn(0.0, 1.0)
-    val isDailyLimitReached = usedTodayFraction >= dailyBudgetFraction - 0.0005 || bucket.remainingFraction <= 0.0001
+    val isDailyLimitReached = usedTodayFraction >= dailyBudgetFraction - 0.0005 || safeRemaining <= 0.0001
 
     return BudgetComputationResult(
         budget = AgyDailyBudget(
             targetDays = clampedDays,
             selectedBucketId = bucket.id,
             groupName = groupName,
-            weeklyRemainingFraction = bucket.remainingFraction,
+            weeklyRemainingFraction = safeRemaining,
             dailyBudgetFraction = dailyBudgetFraction,
             usedTodayFraction = usedTodayFraction,
             remainingTodayFraction = remainingTodayFraction,
@@ -176,7 +210,8 @@ object AntigravityQuotaManager {
     private const val KEY_NOTIFICATIONS_ENABLED = "notifications_enabled"
     private const val KEY_DAY_DATE = "day_date"
     private const val KEY_CYCLE_RESET_TIME = "cycle_reset_time"
-    private const val KEY_DAY_START_REMAINING = "day_start_remaining"
+    private const val KEY_DAY_START_REMAINING = "day_start_remaining" // legacy Float key
+    private const val KEY_DAY_START_REMAINING_BITS = "day_start_remaining_bits" // exact Double IEEE-754 bits
     private const val KEY_NOTIFIED_DATE = "notified_day_date"
 
     private const val CHANNEL_ID = "betermux_agy_quota"
@@ -293,11 +328,14 @@ object AntigravityQuotaManager {
             msg.contains("sign in", ignoreCase = true) ||
             msg.contains("token", ignoreCase = true)
 
-    private fun cleanAgyError(raw: String): String =
+    private fun cleanAgyErrorOrBlank(raw: String): String =
         raw.lines()
             .filterNot { it.contains("logging before google.Init", ignoreCase = true) }
             .joinToString("\n")
             .trim()
+
+    private fun cleanAgyError(raw: String): String =
+        cleanAgyErrorOrBlank(raw)
             .ifEmpty { "Unable to fetch usage; tap refresh to retry" }
 
     suspend fun logout(context: Context): Boolean {
@@ -307,7 +345,9 @@ object AntigravityQuotaManager {
         }
         if (ok) {
             prefs(context).edit()
+                .remove(KEY_DAY_START_REMAINING_BITS)
                 .remove(KEY_DAY_START_REMAINING)
+                .remove(KEY_CYCLE_RESET_TIME)
                 .remove(KEY_DAY_DATE)
                 .remove(KEY_NOTIFIED_DATE)
                 .apply()
@@ -315,6 +355,7 @@ object AntigravityQuotaManager {
                 isLoggedIn = false,
                 groups = emptyList(),
                 budget = null,
+                lastUpdatedMs = null,
                 errorMessage = "Signed out"
             )
         }
@@ -353,14 +394,28 @@ object AntigravityQuotaManager {
         val cur = _state.value
         val match = findSelectedBucket(cur.groups, cur.selectedBucketId) ?: return
         val today = todayDateKey()
+        val safeRemaining = finiteFractionOrZero(match.second.remainingFraction)
         prefs(context).edit()
             .putString(KEY_DAY_DATE, today)
             .putString(KEY_CYCLE_RESET_TIME, match.second.resetTimeIso ?: "")
-            .putFloat(KEY_DAY_START_REMAINING, match.second.remainingFraction.toFloat())
+            .putLong(KEY_DAY_START_REMAINING_BITS, java.lang.Double.doubleToRawLongBits(safeRemaining))
+            .remove(KEY_DAY_START_REMAINING)
             .remove(KEY_NOTIFIED_DATE)
             .apply()
         val budget = recalculateAndPersist(context, cur.groups)
-        _state.value = cur.copy(budget = budget)
+        _state.value = _state.value.copy(budget = budget)
+    }
+
+    internal fun readStoredBaseline(prefs: SharedPreferences): Double? {
+        if (prefs.contains(KEY_DAY_START_REMAINING_BITS)) {
+            val value = java.lang.Double.longBitsToDouble(prefs.getLong(KEY_DAY_START_REMAINING_BITS, 0L))
+            return value.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)
+        }
+        if (prefs.contains(KEY_DAY_START_REMAINING)) {
+            val value = prefs.getFloat(KEY_DAY_START_REMAINING, 1f).toDouble()
+            return value.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)
+        }
+        return null
     }
 
     private fun recalculateAndPersist(context: Context, groups: List<AgyModelGroup>): AgyDailyBudget? {
@@ -371,11 +426,8 @@ object AntigravityQuotaManager {
         val today = todayDateKey()
         val storedDate = prefs.getString(KEY_DAY_DATE, null)
         val storedCycle = prefs.getString(KEY_CYCLE_RESET_TIME, null)?.takeIf { it.isNotBlank() }
-        val storedBaseline = if (prefs.contains(KEY_DAY_START_REMAINING)) {
-            prefs.getFloat(KEY_DAY_START_REMAINING, 1f).toDouble()
-        } else {
-            null
-        }
+        val hadLegacyBaseline = !prefs.contains(KEY_DAY_START_REMAINING_BITS) && prefs.contains(KEY_DAY_START_REMAINING)
+        val storedBaseline = readStoredBaseline(prefs)
 
         val computed = computeDailyBudget(
             bucket = bucket,
@@ -387,11 +439,15 @@ object AntigravityQuotaManager {
             storedDayStartRemaining = storedBaseline
         )
 
-        if (computed.baselineUpdated) {
+        if (computed.baselineUpdated || hadLegacyBaseline) {
             prefs.edit()
                 .putString(KEY_DAY_DATE, today)
                 .putString(KEY_CYCLE_RESET_TIME, bucket.resetTimeIso ?: "")
-                .putFloat(KEY_DAY_START_REMAINING, computed.dayStartRemaining.toFloat())
+                .putLong(
+                    KEY_DAY_START_REMAINING_BITS,
+                    java.lang.Double.doubleToRawLongBits(computed.dayStartRemaining)
+                )
+                .remove(KEY_DAY_START_REMAINING)
                 .apply()
         }
         return computed.budget
@@ -474,35 +530,102 @@ object AntigravityQuotaManager {
     }
 
     private fun runAgyCommand(agyBin: File, args: List<String>): Result<String> {
+        var process: Process? = null
+        var stdoutThread: Thread? = null
+        var stderrThread: Thread? = null
+        val stdoutRef = AtomicReference("")
+        val stderrRef = AtomicReference("")
+        val stdoutError = AtomicReference<Throwable?>(null)
+
         return try {
             val pb = ProcessBuilder(listOf(agyBin.absolutePath) + args)
-            pb.redirectErrorStream(true)
             val env = pb.environment()
             env["HOME"] = TermuxConstants.TERMUX_HOME_DIR_PATH
             env["PREFIX"] = TermuxConstants.TERMUX_PREFIX_DIR_PATH
             env["TMPDIR"] = TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH
             env["LD_LIBRARY_PATH"] = TermuxConstants.TERMUX_LIB_PREFIX_DIR_PATH
             env["PATH"] = "${TermuxConstants.TERMUX_HOME_DIR_PATH}/.local/bin:${TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH}:${env["PATH"] ?: ""}"
-            val process = pb.start()
-            val finished = process.waitFor(20, TimeUnit.SECONDS)
+            val proc = pb.start()
+            process = proc
+
+            runCatching { proc.outputStream.close() }
+
+            stdoutThread = Thread {
+                try {
+                    stdoutRef.set(proc.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+                } catch (t: Throwable) {
+                    stdoutError.set(t)
+                }
+            }.apply {
+                name = "agy-stdout-reader"
+                isDaemon = true
+                start()
+            }
+
+            stderrThread = Thread {
+                try {
+                    stderrRef.set(proc.errorStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+                } catch (_: Throwable) {
+                    // Best-effort drain; ignore stream close errors on destroy/timeout.
+                }
+            }.apply {
+                name = "agy-stderr-reader"
+                isDaemon = true
+                start()
+            }
+
+            val finished = proc.waitFor(20, TimeUnit.SECONDS)
             if (!finished) {
-                process.destroyForcibly()
-                return Result.failure(IllegalStateException("Timed out waiting for agy"))
+                proc.destroyForcibly()
+                runCatching { proc.inputStream.close() }
+                runCatching { proc.errorStream.close() }
+                runCatching { stdoutThread.join(1_000L) }
+                runCatching { stderrThread.join(1_000L) }
+                return Result.failure(IllegalStateException("Timed out waiting for agy after 20s"))
             }
-            val output = process.inputStream.bufferedReader().use { it.readText() }
-            if (process.exitValue() == 0) {
-                Result.success(output)
+
+            runCatching { stdoutThread.join(2_000L) }
+            runCatching { stderrThread.join(2_000L) }
+
+            val stdout = stdoutRef.get()
+            val stderr = stderrRef.get()
+            if (proc.exitValue() == 0) {
+                stdoutError.get()?.let { return Result.failure(it) }
+                Result.success(stdout)
             } else {
-                Result.failure(IllegalStateException(output.trim().ifEmpty { "agy exited with ${process.exitValue()}" }))
+                val errMsg = cleanAgyErrorOrBlank(stderr)
+                    .ifEmpty { cleanAgyErrorOrBlank(stdout) }
+                    .ifEmpty { "agy exited with ${proc.exitValue()}" }
+                Result.failure(IllegalStateException(errMsg))
             }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            process?.destroyForcibly()
+            Result.failure(IllegalStateException("Interrupted while waiting for agy", e))
         } catch (e: Exception) {
+            process?.destroyForcibly()
             Result.failure(e)
+        } finally {
+            process?.let { proc ->
+                runCatching { proc.outputStream.close() }
+                runCatching { proc.inputStream.close() }
+                runCatching { proc.errorStream.close() }
+                if (proc.isAlive) {
+                    proc.destroyForcibly()
+                }
+            }
+            stdoutThread?.takeIf { it.isAlive }?.let { runCatching { it.join(500L) } }
+            stderrThread?.takeIf { it.isAlive }?.let { runCatching { it.join(500L) } }
         }
     }
 
     private fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private fun todayDateKey(): String =
-        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    // Always use UTC date boundaries so daily baselines stay stable across device timezone changes.
+    internal fun todayDateKey(nowMs: Long = System.currentTimeMillis()): String {
+        val formatter = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        formatter.timeZone = TimeZone.getTimeZone("UTC")
+        return formatter.format(Date(nowMs))
+    }
 }

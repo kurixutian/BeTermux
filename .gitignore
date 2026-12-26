@@ -41,6 +41,7 @@ Thumbs.db
 # BeTermux additions
 *.keystore
 *.jks
+keystore.properties
 local.properties
 .gradle/
 .kotlin/

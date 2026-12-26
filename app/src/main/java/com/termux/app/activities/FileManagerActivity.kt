@@ -157,6 +157,7 @@ import com.betermux.theme.BackgroundImageStore
 import com.betermux.theme.LocalWarpPalette
 import com.betermux.theme.WarpBackground
 import com.betermux.theme.warpSurface
+import com.betermux.workspace.FileTreeRepository
 import com.termux.shared.android.PermissionUtils
 import com.termux.shared.termux.TermuxConstants
 import com.termux.shared.termux.file.TermuxFileUtils
@@ -165,6 +166,7 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.Paths
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
@@ -529,7 +531,12 @@ private fun FileBrowserScreen(
 
     fun confirmRename(file: File) {
         val newName = renameText.trim()
-        if (newName.isNotEmpty() && newName != file.name) {
+        val validationError = validateFileEntryName(newName)
+        if (validationError != null) {
+            Toast.makeText(context, validationError, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (newName != file.name) {
             val newFile = File(file.parentFile, newName)
             try {
                 if (file.renameTo(newFile)) {
@@ -1291,8 +1298,13 @@ private fun FileBrowserScreen(
             hint = "filename.txt",
             onDismiss = { newFileTargetDir = null },
             onConfirm = { name ->
+                val error = validateFileEntryName(name)
+                if (error != null) {
+                    Toast.makeText(context, error, Toast.LENGTH_SHORT).show()
+                    return@NameEntryDialog
+                }
                 newFileTargetDir = null
-                val f = File(targetDir, name)
+                val f = File(targetDir, name.trim())
                 try {
                     if (f.createNewFile()) onRefresh()
                     else Toast.makeText(context, "File already exists", Toast.LENGTH_SHORT).show()
@@ -1310,8 +1322,13 @@ private fun FileBrowserScreen(
             hint = "folder-name",
             onDismiss = { newFolderTargetDir = null },
             onConfirm = { name ->
+                val error = validateFileEntryName(name)
+                if (error != null) {
+                    Toast.makeText(context, error, Toast.LENGTH_SHORT).show()
+                    return@NameEntryDialog
+                }
                 newFolderTargetDir = null
-                val f = File(targetDir, name)
+                val f = File(targetDir, name.trim())
                 if (f.mkdir()) onRefresh()
                 else Toast.makeText(context, "Could not create folder", Toast.LENGTH_SHORT).show()
             },
@@ -2570,11 +2587,33 @@ private fun readFile(file: File): String = try {
     ""
 }
 
-private fun deleteRecursive(f: File): Boolean {
-    if (f.isDirectory) {
-        f.listFiles()?.forEach { if (!deleteRecursive(it)) return false }
+/**
+ * Validates a single file, folder, or archive entry name against blank values,
+ * path separators, traversal segments, and null bytes.
+ * Returns a user-facing error message, or null when valid.
+ */
+internal fun validateFileEntryName(name: String): String? {
+    val trimmed = name.trim()
+    return when {
+        trimmed.isEmpty() -> "Name cannot be empty"
+        trimmed == "." || trimmed == ".." -> "Invalid name: $trimmed"
+        trimmed.contains('\u0000') -> "Name contains invalid character"
+        trimmed.contains('/') || trimmed.contains('\\') -> "Name cannot contain path separators"
+        else -> null
     }
-    return f.delete()
+}
+
+private fun deleteRecursive(f: File): Boolean {
+    if (FileTreeRepository.isSymbolicLinkCompat(f)) {
+        return f.delete()
+    }
+    if (f.isDirectory) {
+        val children = f.listFiles() ?: return false
+        for (child in children) {
+            if (!deleteRecursive(child)) return false
+        }
+    }
+    return if (f.exists()) f.delete() else true
 }
 
 private fun friendlyPath(path: String, homeDir: File? = null, sdcardDir: File? = null): String {
@@ -3397,45 +3436,156 @@ private fun listTarContents(file: File, compressed: Boolean, useXz: Boolean = fa
     return entries
 }
 
-private fun extractTar(file: File, destDir: File, compressed: Boolean, onProgress: ((String, Int, Int) -> Unit)?, useXz: Boolean = false): Boolean {
+private fun createSymlinkSafe(parentDir: File, linkFile: File, linkTarget: String) {
     try {
-        destDir.mkdirs()
+        parentDir.mkdirs()
+        val linkPath = linkFile.toPath()
+        if (Files.isSymbolicLink(linkPath) || Files.exists(linkPath, LinkOption.NOFOLLOW_LINKS)) {
+            Files.delete(linkPath)
+        }
+        Files.createSymbolicLink(linkPath, Paths.get(linkTarget))
+    } catch (_: Throwable) {
+        // Symlinks may be unsupported on older Android APIs or certain filesystems
+    }
+}
+
+private fun createHardLinkSafe(parentDir: File, linkFile: File, targetFile: File) {
+    try {
+        parentDir.mkdirs()
+        val linkPath = linkFile.toPath()
+        if (Files.isSymbolicLink(linkPath) || Files.exists(linkPath, LinkOption.NOFOLLOW_LINKS)) {
+            Files.delete(linkPath)
+        }
+        Files.createLink(linkPath, targetFile.toPath())
+    } catch (_: Throwable) {
+        // Hardlinks may be unsupported on older Android APIs or certain filesystems
+    }
+}
+
+/**
+ * Extracts a tar stream directly into [destDir] entry-by-entry without buffering
+ * headers in memory. Guards regular files, directories, symlinks, and hardlinks
+ * against canonical path traversal outside [destDir].
+ */
+internal fun extractTarStreamSafe(
+    inputStream: java.io.InputStream,
+    destDir: File,
+    compressed: Boolean = false,
+    useXz: Boolean = false,
+    onProgress: ((String, Int, Int) -> Unit)? = null
+): Boolean {
+    return try {
+        if (!destDir.exists() && !destDir.mkdirs()) {
+            return false
+        }
         val destDirCanon = destDir.canonicalPath
-        var inputStream: java.io.InputStream = file.inputStream()
-        if (useXz) {
-            inputStream = XZCompressorInputStream(inputStream)
-        } else if (compressed) {
-            inputStream = GzipCompressorInputStream(inputStream)
+        val tarStream: java.io.InputStream = when {
+            useXz -> XZCompressorInputStream(inputStream)
+            compressed -> GzipCompressorInputStream(inputStream)
+            else -> inputStream
         }
-        val tarIn = TarArchiveInputStream(inputStream)
-        var entry: TarArchiveEntry? = tarIn.getNextTarEntry()
-        var processed = 0
-        val entries = mutableListOf<TarArchiveEntry>()
-        while (entry != null) {
-            entries.add(entry)
-            entry = tarIn.getNextTarEntry()
-        }
-        for (entry in entries) {
-            val destFile = File(destDir, entry.name)
-            if (!isPathInside(destDirCanon, destFile)) {
-                // Entry escapes destination directory — skip (zip/tar slip)
-                continue
-            }
-            if (entry.isDirectory) {
-                destFile.mkdirs()
-            } else {
-                destFile.parentFile?.mkdirs()
-                destFile.outputStream().use { out ->
-                    IOUtils.copy(tarIn, out)
+        TarArchiveInputStream(tarStream).use { tarIn ->
+            var entry: TarArchiveEntry? = tarIn.getNextTarEntry()
+            var processed = 0
+            while (entry != null) {
+                val entryName = entry.name
+                val normalizedName = entryName.replace('\\', '/')
+                if (entryName.contains('\u0000') || normalizedName.startsWith("/")) {
+                    entry = tarIn.getNextTarEntry()
+                    continue
                 }
+                val destFile = File(destDir, normalizedName)
+                if (!isPathInside(destDirCanon, destFile)) {
+                    // Entry escapes destination directory — skip (tar slip)
+                    entry = tarIn.getNextTarEntry()
+                    continue
+                }
+                val parentDir = destFile.parentFile ?: destDir
+                if (!isPathInside(destDirCanon, parentDir)) {
+                    entry = tarIn.getNextTarEntry()
+                    continue
+                }
+
+                when {
+                    entry.isDirectory -> {
+                        destFile.mkdirs()
+                    }
+                    entry.isSymbolicLink -> {
+                        val linkName = entry.linkName ?: ""
+                        val normalizedLink = linkName.replace('\\', '/')
+                        val isRootEntry = try { destFile.canonicalPath == destDirCanon } catch (_: Exception) { true }
+                        if (!isRootEntry &&
+                            normalizedLink.isNotEmpty() &&
+                            !linkName.contains('\u0000') &&
+                            !normalizedLink.startsWith("/") &&
+                            isPathInside(destDirCanon, File(parentDir, normalizedLink))
+                        ) {
+                            createSymlinkSafe(parentDir, destFile, normalizedLink)
+                        } else {
+                            entry = tarIn.getNextTarEntry()
+                            continue
+                        }
+                    }
+                    entry.isLink -> {
+                        val linkName = entry.linkName ?: ""
+                        val normalizedLink = linkName.replace('\\', '/')
+                        val isRootEntry = try { destFile.canonicalPath == destDirCanon } catch (_: Exception) { true }
+                        val targetFile = File(destDir, normalizedLink)
+                        if (!isRootEntry &&
+                            normalizedLink.isNotEmpty() &&
+                            !linkName.contains('\u0000') &&
+                            !normalizedLink.startsWith("/") &&
+                            isPathInside(destDirCanon, targetFile) &&
+                            targetFile.exists() &&
+                            !FileTreeRepository.isSymbolicLinkCompat(targetFile)
+                        ) {
+                            createHardLinkSafe(parentDir, destFile, targetFile)
+                        } else {
+                            entry = tarIn.getNextTarEntry()
+                            continue
+                        }
+                    }
+                    entry.isFile -> {
+                        val isRootEntry = try { destFile.canonicalPath == destDirCanon } catch (_: Exception) { true }
+                        if (isRootEntry) {
+                            entry = tarIn.getNextTarEntry()
+                            continue
+                        }
+                        parentDir.mkdirs()
+                        if (!isPathInside(destDirCanon, parentDir) || !isPathInside(destDirCanon, destFile)) {
+                            entry = tarIn.getNextTarEntry()
+                            continue
+                        }
+                        if (FileTreeRepository.isSymbolicLinkCompat(destFile)) {
+                            destFile.delete()
+                        }
+                        destFile.outputStream().use { out ->
+                            IOUtils.copy(tarIn, out)
+                        }
+                    }
+                    else -> {
+                        entry = tarIn.getNextTarEntry()
+                        continue
+                    }
+                }
+                processed++
+                onProgress?.invoke(entryName, processed, -1)
+                entry = tarIn.getNextTarEntry()
             }
-            processed++
-            onProgress?.invoke(entry.name, processed, entries.size)
         }
-        tarIn.close()
-        return true
+        true
     } catch (e: Exception) {
-        return false
+        false
+    }
+}
+
+private fun extractTar(file: File, destDir: File, compressed: Boolean, onProgress: ((String, Int, Int) -> Unit)?, useXz: Boolean = false): Boolean {
+    return try {
+        file.inputStream().use { fileIn ->
+            extractTarStreamSafe(fileIn, destDir, compressed, useXz, onProgress)
+        }
+    } catch (e: Exception) {
+        false
     }
 }
 
@@ -3579,46 +3729,7 @@ private fun extractDeb(file: File, destDir: File, onProgress: ((String, Int, Int
 }
 
 private fun extractTarFromStream(inputStream: java.io.InputStream, destDir: File, compressed: Boolean, useXz: Boolean, onProgress: ((String, Int, Int) -> Unit)?): Boolean {
-    try {
-        destDir.mkdirs()
-        val destDirCanon = destDir.canonicalPath
-        var tarIn: TarArchiveInputStream
-        if (useXz) {
-            tarIn = TarArchiveInputStream(XZCompressorInputStream(inputStream))
-        } else if (compressed) {
-            tarIn = TarArchiveInputStream(GzipCompressorInputStream(inputStream))
-        } else {
-            tarIn = TarArchiveInputStream(inputStream)
-        }
-        var entry: TarArchiveEntry? = tarIn.getNextTarEntry()
-        val entries = mutableListOf<TarArchiveEntry>()
-        while (entry != null) {
-            entries.add(entry)
-            entry = tarIn.getNextTarEntry()
-        }
-        var processed = 0
-        for (entry in entries) {
-            val destFile = File(destDir, entry.name)
-            if (!isPathInside(destDirCanon, destFile)) {
-                // Entry escapes destination directory — skip (zip/tar slip)
-                continue
-            }
-            if (entry.isDirectory) {
-                destFile.mkdirs()
-            } else {
-                destFile.parentFile?.mkdirs()
-                destFile.outputStream().use { out ->
-                    IOUtils.copy(tarIn, out)
-                }
-            }
-            processed++
-            onProgress?.invoke(entry.name, processed, entries.size)
-        }
-        tarIn.close()
-        return true
-    } catch (e: Exception) {
-        return false
-    }
+    return extractTarStreamSafe(inputStream, destDir, compressed, useXz, onProgress)
 }
 
 // ===== Archive Dialog Helpers =====
@@ -3661,9 +3772,19 @@ fun ArchiveExtractDialog(
         },
         confirmButton = {
             Button(onClick = {
-                val baseDest = File(destDir)
+                val trimmedDest = destDir.trim()
+                if (trimmedDest.isEmpty() || trimmedDest.contains('\u0000')) {
+                    Toast.makeText(context, "Invalid destination path", Toast.LENGTH_SHORT).show()
+                    return@Button
+                }
+                val baseDest = File(trimmedDest)
                 val finalDest = if (extractToSubfolder) {
-                    File(baseDest, folderName)
+                    val error = validateFileEntryName(folderName)
+                    if (error != null) {
+                        Toast.makeText(context, error, Toast.LENGTH_SHORT).show()
+                        return@Button
+                    }
+                    File(baseDest, folderName.trim())
                 } else {
                     baseDest
                 }
@@ -3720,7 +3841,18 @@ fun ArchiveCompressDialog(
         },
         confirmButton = {
             Button(onClick = {
-                val destFile = File(files.first().parentFile, destName)
+                val trimmedName = destName.trim()
+                val error = validateFileEntryName(trimmedName)
+                if (error != null) {
+                    Toast.makeText(context, error, Toast.LENGTH_SHORT).show()
+                    return@Button
+                }
+                val parent = files.firstOrNull()?.parentFile
+                if (parent == null) {
+                    Toast.makeText(context, "Invalid destination folder", Toast.LENGTH_SHORT).show()
+                    return@Button
+                }
+                val destFile = File(parent, trimmedName)
                 onCompress(destFile, archiveType)
             }) { Text("Compress") }
         },
@@ -3852,13 +3984,37 @@ internal fun installApk(context: Context, file: File) {
     }
 }
 
+private fun shellSingleQuote(value: String): String =
+    "'" + value.replace("'", "'\\''") + "'"
+
 // Install DEB via pkg/dpkg in Termux terminal
 internal fun installDeb(context: Context, file: File) {
+    val canonicalFile = try {
+        file.canonicalFile
+    } catch (e: Exception) {
+        Toast.makeText(context, "Invalid package path", Toast.LENGTH_SHORT).show()
+        return
+    }
+    val parentDir = canonicalFile.parentFile
+    if (!canonicalFile.exists() ||
+        !canonicalFile.isFile ||
+        parentDir == null ||
+        !parentDir.isDirectory ||
+        !canonicalFile.name.lowercase(Locale.ROOT).endsWith(".deb") ||
+        canonicalFile.absolutePath.contains('\u0000') ||
+        canonicalFile.name.contains('\n') ||
+        canonicalFile.name.contains('\r') ||
+        validateFileEntryName(canonicalFile.name) != null
+    ) {
+        Toast.makeText(context, "Invalid .deb package file", Toast.LENGTH_SHORT).show()
+        return
+    }
+    val quotedTarget = shellSingleQuote("./${canonicalFile.name}")
     val intent = Intent(context, TermuxActivity::class.java).apply {
         action = Intent.ACTION_VIEW
-        putExtra("OPEN_FILE_PATH", file.absolutePath)
-        putExtra("CD_TO_PATH", file.parentFile?.absolutePath ?: "/")
-        putExtra("INITIAL_COMMAND", "pkg install ./${file.name}")
+        putExtra("OPEN_FILE_PATH", canonicalFile.absolutePath)
+        putExtra("CD_TO_PATH", parentDir.absolutePath)
+        putExtra("INITIAL_COMMAND", "pkg install $quotedTarget")
         addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
     }
     context.startActivity(intent)

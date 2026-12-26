@@ -463,15 +463,17 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
                 if (newSession != null && s.resumeCommand != null && !s.resumeCommand.trim().isEmpty()) {
                     final String cmd = s.resumeCommand.trim();
-                    final TermuxSession ts = newSession;
-                    final int delay = 400 + (i * 250);
-                    mHandler.postDelayed(() -> {
-                        try {
-                            if (ts.getTerminalSession() != null && ts.getTerminalSession().isRunning()) {
-                                ts.getTerminalSession().write(cmd + "\n");
-                            }
-                        } catch (Exception ignored) { }
-                    }, delay);
+                    if (cmd.indexOf('\n') == -1 && cmd.indexOf('\r') == -1 && cmd.indexOf('\0') == -1) {
+                        final TermuxSession ts = newSession;
+                        final int delay = 400 + (i * 250);
+                        mHandler.postDelayed(() -> {
+                            try {
+                                if (ts.getTerminalSession() != null && ts.getTerminalSession().isRunning()) {
+                                    ts.getTerminalSession().write(cmd + "\n");
+                                }
+                            } catch (Exception ignored) { }
+                        }, delay);
+                    }
                 }
             } catch (Throwable t) {
                 Logger.logError(LOG_TAG, "Restore failed for session '" + s.name + "': " + t);

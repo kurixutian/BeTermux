@@ -24,6 +24,7 @@ import com.termux.shared.termux.TermuxConstants;
 import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.util.Locale;
 
 import androidx.annotation.NonNull;
 
@@ -128,6 +129,57 @@ public class TermuxOpenReceiver extends BroadcastReceiver {
 
         private static final String LOG_TAG = "TermuxContentProvider";
 
+        private static final String[] PROTECTED_HOME_RELATIVE_PATHS = {
+            ".zshrc",
+            ".zshenv",
+            ".zprofile",
+            ".bashrc",
+            ".bash_profile",
+            ".profile",
+            ".termux/startup-script.sh",
+            ".termux/session_state.json",
+        };
+
+        private static final String[] PROTECTED_HOME_RELATIVE_DIRS = {
+            ".termux/boot",
+            ".ssh",
+        };
+
+        static boolean isPathWithin(String canonicalPath, String canonicalRoot) {
+            if (canonicalPath == null || canonicalRoot == null) return false;
+            if (canonicalRoot.equals(File.separator)) {
+                return canonicalPath.startsWith(File.separator);
+            }
+            if (canonicalRoot.endsWith(File.separator)) {
+                String trimmed = canonicalRoot.substring(0, canonicalRoot.length() - 1);
+                return canonicalPath.equals(trimmed) || canonicalPath.startsWith(canonicalRoot);
+            }
+            return canonicalPath.equals(canonicalRoot)
+                || canonicalPath.startsWith(canonicalRoot + File.separator);
+        }
+
+        static boolean isWriteMode(String mode) {
+            if (mode == null) return false;
+            String lower = mode.toLowerCase(Locale.ROOT);
+            return lower.indexOf('w') >= 0 || lower.indexOf('a') >= 0 || lower.indexOf('t') >= 0;
+        }
+
+        static boolean isProtectedConfigPath(String canonicalPath, String canonicalHomePath) {
+            if (canonicalPath == null || canonicalHomePath == null) return false;
+            String home = canonicalHomePath.endsWith(File.separator)
+                ? canonicalHomePath.substring(0, canonicalHomePath.length() - 1)
+                : canonicalHomePath;
+            for (String rel : PROTECTED_HOME_RELATIVE_PATHS) {
+                String target = home + File.separator + rel.replace('/', File.separatorChar);
+                if (canonicalPath.equals(target)) return true;
+            }
+            for (String relDir : PROTECTED_HOME_RELATIVE_DIRS) {
+                String dir = home + File.separator + relDir.replace('/', File.separatorChar);
+                if (isPathWithin(canonicalPath, dir)) return true;
+            }
+            return false;
+        }
+
         @Override
         public boolean onCreate() {
             return true;
@@ -204,9 +256,10 @@ public class TermuxOpenReceiver extends BroadcastReceiver {
                 String path = file.getCanonicalPath();
                 String callingPackageName = getCallingPackage();
                 Logger.logDebug(LOG_TAG, "Open file request received from " + callingPackageName + " for \"" + path + "\" with mode \"" + mode + "\"");
+                String termuxFilesPath = new File(TermuxConstants.TERMUX_FILES_DIR_PATH).getCanonicalPath();
                 String storagePath = Environment.getExternalStorageDirectory().getCanonicalPath();
                 // See https://support.google.com/faqs/answer/7496913:
-                if (!(path.startsWith(TermuxConstants.TERMUX_FILES_DIR_PATH) || path.startsWith(storagePath))) {
+                if (!(isPathWithin(path, termuxFilesPath) || isPathWithin(path, storagePath))) {
                     throw new IllegalArgumentException("Invalid path: " + path);
                 }
 
@@ -218,9 +271,15 @@ public class TermuxOpenReceiver extends BroadcastReceiver {
 
                 // **DO NOT** allow these files to be modified by ContentProvider exposed to external
                 // apps, since they may silently modify the values for security properties like
-                // TermuxConstants.PROP_ALLOW_EXTERNAL_APPS set by users without their explicit consent.
-                if (TermuxConstants.TERMUX_PROPERTIES_FILE_PATHS_LIST.contains(path) ||
-                    TermuxConstants.TERMUX_FLOAT_PROPERTIES_FILE_PATHS_LIST.contains(path)) {
+                // TermuxConstants.PROP_ALLOW_EXTERNAL_APPS or execute arbitrary shell/boot/SSH config.
+                String homePath = new File(TermuxConstants.TERMUX_HOME_DIR_PATH).getCanonicalPath();
+                boolean isProtected = TermuxConstants.TERMUX_PROPERTIES_FILE_PATHS_LIST.contains(path)
+                    || TermuxConstants.TERMUX_FLOAT_PROPERTIES_FILE_PATHS_LIST.contains(path)
+                    || isProtectedConfigPath(path, homePath);
+                if (isProtected && isWriteMode(mode)) {
+                    if (mode.toLowerCase(Locale.ROOT).indexOf('r') < 0) {
+                        throw new SecurityException("Write access denied for protected path: " + path);
+                    }
                     mode = "r";
                 }
 

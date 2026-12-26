@@ -518,19 +518,64 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         handleFileIntent(intent);
     }
 
+    /**
+     * Reconstructs a safe single-quoted `pkg install` command only when the incoming
+     * intent's INITIAL_COMMAND exactly matches the canonical .deb file in CD_TO_PATH.
+     */
+    @Nullable
+    private static String buildSafeDebInstallCommand(@Nullable String filePath,
+                                                     @Nullable String cdPath,
+                                                     @Nullable String initialCmd) {
+        if (filePath == null || filePath.isEmpty()
+                || cdPath == null || cdPath.isEmpty()
+                || initialCmd == null || initialCmd.isEmpty()) {
+            return null;
+        }
+        try {
+            File canonicalFile = new File(filePath).getCanonicalFile();
+            File canonicalParent = canonicalFile.getParentFile();
+            File canonicalCdDir = new File(cdPath).getCanonicalFile();
+            if (!canonicalFile.exists() || !canonicalFile.isFile() || canonicalParent == null) {
+                return null;
+            }
+            String name = canonicalFile.getName();
+            if (!name.toLowerCase(java.util.Locale.ROOT).endsWith(".deb")
+                    || name.contains("\0") || name.contains("\r") || name.contains("\n")
+                    || !canonicalParent.equals(canonicalCdDir)) {
+                return null;
+            }
+            String expectedCmd = "pkg install '" + ("./" + name).replace("'", "'\\''") + "'";
+            return expectedCmd.equals(initialCmd) ? expectedCmd : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
     private void handleFileIntent(Intent intent) {
         if (intent == null) return;
         String cdPath = intent.getStringExtra("CD_TO_PATH");
+        String filePath = intent.getStringExtra("OPEN_FILE_PATH");
+        String initialCmd = intent.getStringExtra("INITIAL_COMMAND");
         if (cdPath != null && !cdPath.isEmpty()) {
+            String safeDebCmd = buildSafeDebInstallCommand(filePath, cdPath, initialCmd);
             if (getCurrentSession() != null) {
                 cdCurrentSessionTo(cdPath);
+                if (safeDebCmd != null) {
+                    TerminalSession session = getCurrentSession();
+                    if (session != null && session.isRunning()) {
+                        byte[] bytes = (safeDebCmd + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                        session.write(bytes, 0, bytes.length);
+                    }
+                }
             } else {
                 // Cold start: no session yet — apply once onResume has one
                 mPendingCdPath = cdPath;
+                if (safeDebCmd != null) {
+                    com.betermux.features.BeTermuxSettings.setPendingCommand(this, safeDebCmd + "\n");
+                }
             }
             return;
         }
-        String filePath = intent.getStringExtra("OPEN_FILE_PATH");
         if (filePath != null && !filePath.isEmpty()) {
             File file = new File(filePath);
             if (file.exists()) {
@@ -769,7 +814,7 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         // torn down while a game is in the foreground, the next launch can rehydrate the tabs. The
         // keep-alive wake lock is already held continuously by the service (session-driven).
         if (mTermuxService != null)
-            SessionStatePersister.save(this, mTermuxService.getTermuxSessions());
+            SessionStatePersister.save(this, new java.util.ArrayList<>(mTermuxService.getTermuxSessions()));
     }
 
     @Override

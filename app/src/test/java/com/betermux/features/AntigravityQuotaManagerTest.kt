@@ -93,4 +93,54 @@ class AntigravityQuotaManagerTest {
         assertEquals(0.0, nextDay.budget.usedTodayFraction, 0.0001)
         assertFalse(nextDay.budget.isDailyLimitReached)
     }
+
+    @Test
+    fun isSameQuotaCycleMatchesEquivalentIsoTimestampsAcrossFormats() {
+        assertTrue(isSameQuotaCycle("2026-12-20T18:50:21Z", "2026-12-20T18:50:21+00:00"))
+        assertTrue(isSameQuotaCycle("2026-12-20T18:50:21.123Z", "2026-12-20T18:50:21Z"))
+        assertTrue(isSameQuotaCycle("2026-12-20T19:50:21+01:00", "2026-12-20T18:50:21Z"))
+        assertFalse(isSameQuotaCycle("2026-12-20T18:50:21Z", "2026-12-27T18:50:21Z"))
+    }
+
+    @Test
+    fun doubleRawBitsPreserveExactBaselineWithoutFloatRoundingReset() {
+        val precise = 0.8612345678901234
+        val asFloat = precise.toFloat().toDouble()
+        // Confirm Float loses precision while Double bits stay identical
+        assertFalse(asFloat == precise)
+        val restored = java.lang.Double.longBitsToDouble(java.lang.Double.doubleToRawLongBits(precise))
+        assertEquals(precise, restored, 0.0)
+
+        val bucket = AgyBucket(
+            id = "gemini-weekly",
+            name = "Weekly",
+            description = "",
+            window = "weekly",
+            remainingFraction = precise,
+            resetTimeIso = "2026-12-20T18:50:21Z",
+            disabled = false
+        )
+        val result = computeDailyBudget(
+            bucket = bucket,
+            groupName = "Gemini Models",
+            targetDays = 6,
+            todayKey = "2026-12-14",
+            storedDateKey = "2026-12-14",
+            storedCycleResetTime = "2026-12-20T18:50:21+00:00",
+            storedDayStartRemaining = restored
+        )
+        assertFalse(result.baselineUpdated)
+        assertEquals(0.0, result.budget.usedTodayFraction, 0.0)
+    }
+
+    @Test
+    fun parseAgyUsageJsonGuardsAgainstNaNFraction() {
+        val raw = """
+            {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"G","description":"","buckets":[{"id":"b1","name":"Weekly","description":"","window":"weekly","remaining_fraction":"not-a-number","reset_time":"2026-12-20T18:50:21Z"}]}]}}}
+        """.trimIndent()
+        val parsed = parseAgyUsageJson(raw).getOrThrow()
+        val fraction = parsed[0].buckets[0].remainingFraction
+        assertTrue(fraction.isFinite())
+        assertEquals(0.0, fraction, 0.0)
+    }
 }

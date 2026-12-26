@@ -104,6 +104,87 @@ public final class SessionStatePersister {
         } catch (Exception ignored) { }
     }
 
+    /** Single-quotes a value for POSIX shell interpolation (' -> '\''). */
+    static String shellQuote(String value) {
+        if (value == null) return "''";
+        return "'" + value.replace("'", "'\\''") + "'";
+    }
+
+    /** Rejects empty tokens, leading '-' option injection, control chars, and whitespace. */
+    static boolean isSafeSessionToken(String token) {
+        if (token == null || token.isEmpty()) return false;
+        if (token.startsWith("-")) return false;
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            if (c == '\0' || c == '\r' || c == '\n' || Character.isWhitespace(c)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Builds a strictly shell-quoted resume command from raw argv tokens (NUL-split /proc/<pid>/cmdline).
+     * Package-private for unit testing.
+     */
+    static String buildResumeCommandFromArgs(String[] parts, String agyConvId) {
+        if (parts == null || parts.length == 0 || parts[0] == null || parts[0].isEmpty()) {
+            return "";
+        }
+        int cmdOffset = 0;
+        String binaryName = new File(parts[0]).getName();
+
+        // Check if node/python wrapper was used
+        if ((binaryName.equals("node") || binaryName.equals("python") || binaryName.equals("python3")
+                || binaryName.equals("sh") || binaryName.equals("bash"))
+                && parts.length > 1 && parts[1] != null && !parts[1].isEmpty()) {
+            binaryName = new File(parts[1]).getName();
+            cmdOffset = 1;
+        }
+
+        if (binaryName.equals("agy")) {
+            if (isSafeSessionToken(agyConvId)) {
+                return "agy --conversation " + shellQuote(agyConvId);
+            }
+            return "agy -c";
+        } else if (binaryName.equals("opencode") || binaryName.startsWith("opencode")) {
+            for (int i = cmdOffset + 1; i < parts.length - 1; i++) {
+                if ("-s".equals(parts[i]) || "--session".equals(parts[i])) {
+                    if (isSafeSessionToken(parts[i + 1])) {
+                        return "opencode --session " + shellQuote(parts[i + 1]);
+                    }
+                    return "";
+                }
+            }
+            return "opencode -c";
+        } else if (binaryName.equals("claude")) {
+            return "claude --continue";
+        } else if (binaryName.equals("codex")) {
+            for (int i = cmdOffset + 1; i < parts.length - 1; i++) {
+                if ("-s".equals(parts[i]) || "--session".equals(parts[i])
+                        || "-r".equals(parts[i]) || "--resume".equals(parts[i])) {
+                    if (isSafeSessionToken(parts[i + 1])) {
+                        return "codex resume --no-daemon " + parts[i] + " " + shellQuote(parts[i + 1]);
+                    }
+                    return "";
+                }
+            }
+            return "codex resume --no-daemon";
+        } else if (binaryName.equals("gemini")) {
+            for (int i = cmdOffset + 1; i < parts.length - 1; i++) {
+                if ("-r".equals(parts[i]) || "--resume".equals(parts[i])) {
+                    if (isSafeSessionToken(parts[i + 1])) {
+                        return "gemini -r " + shellQuote(parts[i + 1]);
+                    }
+                    return "";
+                }
+            }
+            return "gemini -r latest";
+        }
+
+        return "";
+    }
+
     private static String detectResumeCommand(int pid) {
         int tpgid = -1;
         try (java.io.BufferedReader reader = new java.io.BufferedReader(new java.io.FileReader("/proc/" + pid + "/stat"), 256)) {
@@ -129,50 +210,20 @@ public final class SessionStatePersister {
         try {
             byte[] bytes = Files.readAllBytes(Paths.get("/proc/" + tpgid + "/cmdline"));
             if (bytes.length == 0) return "";
-            String cmdline = new String(bytes, java.nio.charset.StandardCharsets.UTF_8).replace('\0', ' ').trim();
-            String firstArg = cmdline.split("\\s+")[0];
+            String raw = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
+            while (raw.endsWith("\0")) {
+                raw = raw.substring(0, raw.length() - 1);
+            }
+            if (raw.isEmpty()) return "";
+            String[] parts = raw.split("\0");
+            String firstArg = parts[0];
             String binaryName = new File(firstArg).getName();
-
-            // Check if node/python wrapper was used
-            if ((binaryName.equals("node") || binaryName.equals("python") || binaryName.equals("python3") || binaryName.equals("sh") || binaryName.equals("bash"))
-                    && cmdline.split("\\s+").length > 1) {
-                String secondArg = cmdline.split("\\s+")[1];
-                binaryName = new File(secondArg).getName();
+            if ((binaryName.equals("node") || binaryName.equals("python") || binaryName.equals("python3")
+                    || binaryName.equals("sh") || binaryName.equals("bash")) && parts.length > 1) {
+                binaryName = new File(parts[1]).getName();
             }
-
-            if (binaryName.equals("agy")) {
-                String convId = findAgyConversationId(tpgid);
-                if (convId != null && !convId.isEmpty()) {
-                    return "agy --conversation " + convId;
-                }
-                return "agy -c";
-            } else if (binaryName.equals("opencode") || binaryName.startsWith("opencode")) {
-                String[] parts = cmdline.split("\\s+");
-                for (int i = 0; i < parts.length - 1; i++) {
-                    if ("-s".equals(parts[i]) || "--session".equals(parts[i])) {
-                        return "opencode --session " + parts[i + 1];
-                    }
-                }
-                return "opencode -c";
-            } else if (binaryName.equals("claude")) {
-                return "claude --continue";
-            } else if (binaryName.equals("codex")) {
-                String[] parts = cmdline.split("\\s+");
-                for (int i = 0; i < parts.length - 1; i++) {
-                    if ("-s".equals(parts[i]) || "--session".equals(parts[i]) || "-r".equals(parts[i]) || "--resume".equals(parts[i])) {
-                        return "codex resume --no-daemon " + parts[i] + " " + parts[i + 1];
-                    }
-                }
-                return "codex resume --no-daemon";
-            } else if (binaryName.equals("gemini")) {
-                String[] parts = cmdline.split("\\s+");
-                for (int i = 0; i < parts.length - 1; i++) {
-                    if ("-r".equals(parts[i]) || "--resume".equals(parts[i])) {
-                        return "gemini -r " + parts[i + 1];
-                    }
-                }
-                return "gemini -r latest";
-            }
+            String agyConvId = "agy".equals(binaryName) ? findAgyConversationId(tpgid) : null;
+            return buildResumeCommandFromArgs(parts, agyConvId);
         } catch (Exception ignored) { }
 
         return "";

@@ -4,6 +4,7 @@ import android.util.Log;
 import com.termux.shared.termux.TermuxConstants;
 import org.json.JSONArray;
 import java.io.*;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -12,6 +13,18 @@ public class SshProfileStore {
     private static final String TAG = "SshProfileStore";
     private static final String FILE_NAME = ".termux/ssh-profiles.json";
     private static boolean sLastLoadFailed = false;
+
+    public static boolean isLastLoadFailed() {
+        return sLastLoadFailed;
+    }
+
+    private static void setOwnerOnlyPermissions(File f) {
+        f.setReadable(false, false);
+        f.setReadable(true, true);
+        f.setWritable(false, false);
+        f.setWritable(true, true);
+        f.setExecutable(false, false);
+    }
 
     private static File profilesFile() {
         return new File(TermuxConstants.TERMUX_HOME_DIR_PATH, FILE_NAME);
@@ -25,7 +38,8 @@ public class SshProfileStore {
         List<SshProfile> list = new ArrayList<>();
         sLastLoadFailed = false;
         if (!f.exists()) return list;
-        try (BufferedReader br = new BufferedReader(new FileReader(f))) {
+        try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
             StringBuilder sb = new StringBuilder();
             String line;
             while ((line = br.readLine()) != null) sb.append(line);
@@ -40,29 +54,45 @@ public class SshProfileStore {
         return list;
     }
 
-    public static void save(List<SshProfile> profiles) {
-        save(profiles, profilesFile());
+    public static boolean save(List<SshProfile> profiles) {
+        return save(profiles, profilesFile());
     }
 
-    static void save(List<SshProfile> profiles, File f) {
+    static boolean save(List<SshProfile> profiles, File f) {
+        if (sLastLoadFailed) {
+            Log.e(TAG, "Refusing to overwrite SSH profiles at " + f.getAbsolutePath()
+                    + " because the previous load failed");
+            return false;
+        }
         try {
             File parent = f.getParentFile();
             if (parent != null) parent.mkdirs();
             JSONArray arr = new JSONArray();
             for (SshProfile p : profiles) arr.put(p.toJson());
+            String content = arr.toString(2);
             File tmp = new File(parent, f.getName() + ".tmp");
-            try (FileWriter fw = new FileWriter(tmp)) {
-                fw.write(arr.toString(2));
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                setOwnerOnlyPermissions(tmp);
+                try (OutputStreamWriter writer = new OutputStreamWriter(fos, StandardCharsets.UTF_8)) {
+                    writer.write(content);
+                }
             }
+            setOwnerOnlyPermissions(tmp);
             if (!tmp.renameTo(f)) {
-                try (FileWriter fw = new FileWriter(f)) {
-                    fw.write(arr.toString(2));
+                try (FileOutputStream fos = new FileOutputStream(f)) {
+                    setOwnerOnlyPermissions(f);
+                    try (OutputStreamWriter writer = new OutputStreamWriter(fos, StandardCharsets.UTF_8)) {
+                        writer.write(content);
+                    }
                 }
                 tmp.delete();
             }
+            setOwnerOnlyPermissions(f);
             sLastLoadFailed = false;
+            return true;
         } catch (Exception e) {
             Log.e(TAG, "Failed to save SSH profiles to " + f.getAbsolutePath(), e);
+            return false;
         }
     }
 }

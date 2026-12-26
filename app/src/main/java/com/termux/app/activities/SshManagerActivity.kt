@@ -1,6 +1,7 @@
 package com.termux.app.activities
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.BorderStroke
@@ -43,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -50,6 +52,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -77,8 +80,18 @@ class SshManagerActivity : AppCompatActivity() {
                 SshManagerScreen(
                     onBack = { finish() },
                     onConnect = { profile ->
-                        BeTermuxSettings.setPendingCommand(this, profile.buildCommand() + "\n")
-                        finishAffinity()
+                        val command = try {
+                            profile.buildCommand() + "\n"
+                        } catch (e: IllegalArgumentException) {
+                            Toast.makeText(
+                                this,
+                                e.message ?: "Invalid SSH profile",
+                                Toast.LENGTH_LONG,
+                            ).show()
+                            return@SshManagerScreen
+                        }
+                        BeTermuxSettings.setPendingCommand(this, command)
+                        finish()
                     },
                 )
             }
@@ -92,7 +105,19 @@ private fun SshManagerScreen(
     onBack: () -> Unit,
     onConnect: (SshProfile) -> Unit,
 ) {
+    val context = LocalContext.current
     val profiles = remember { mutableStateListOf<SshProfile>().apply { addAll(SshProfileStore.load()) } }
+    val loadFailed = remember { SshProfileStore.isLastLoadFailed() }
+
+    LaunchedEffect(loadFailed) {
+        if (loadFailed) {
+            Toast.makeText(
+                context,
+                "Could not load SSH profiles; saving is disabled to protect existing data.",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
+    }
 
     // Dialog state
     var editorProfile by remember { mutableStateOf<SshProfile?>(null) } // profile being edited
@@ -100,7 +125,18 @@ private fun SshManagerScreen(
     var connectTarget by remember { mutableStateOf<SshProfile?>(null) }
     var deleteTarget by remember { mutableStateOf<SshProfile?>(null) }
 
-    fun persist() = SshProfileStore.save(profiles.toMutableList())
+    fun persist(updated: List<SshProfile>): Boolean {
+        val saved = SshProfileStore.save(updated.toMutableList())
+        if (!saved) {
+            val msg = if (SshProfileStore.isLastLoadFailed()) {
+                "Saving disabled: existing ssh-profiles.json failed to load."
+            } else {
+                "Failed to save SSH profiles."
+            }
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        }
+        return saved
+    }
 
     WarpBackground {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -170,9 +206,23 @@ private fun SshManagerScreen(
             existing = editorProfile,
             onDismiss = { showEditor = false },
             onSave = { result ->
-                if (editorProfile == null) profiles.add(result)
-                persist()
-                showEditor = false
+                val updated = profiles.toMutableList()
+                val existing = editorProfile
+                if (existing == null) {
+                    updated.add(result)
+                } else {
+                    val idx = updated.indexOfFirst { it.id == existing.id }
+                    if (idx >= 0) updated[idx] = result else updated.add(result)
+                }
+                if (persist(updated)) {
+                    if (existing == null) {
+                        profiles.add(result)
+                    } else {
+                        val idx = profiles.indexOfFirst { it.id == existing.id }
+                        if (idx >= 0) profiles[idx] = result else profiles.add(result)
+                    }
+                    showEditor = false
+                }
             },
         )
     }
@@ -203,8 +253,10 @@ private fun SshManagerScreen(
             text = { Text("Delete \"${profile.nickname}\"?") },
             confirmButton = {
                 TextButton(onClick = {
-                    profiles.remove(profile)
-                    persist()
+                    val updated = profiles.toMutableList().apply { remove(profile) }
+                    if (persist(updated)) {
+                        profiles.remove(profile)
+                    }
                     deleteTarget = null
                 }) { Text("Delete") }
             },
@@ -337,18 +389,25 @@ private fun SshEditorDialog(
                     error = "Nickname, host, and username are required"
                     return@TextButton
                 }
-                val profile = existing ?: SshProfile()
-                profile.nickname = nickname.trim()
-                profile.host = host.trim()
-                profile.port = port.trim().toIntOrNull() ?: 22
-                profile.username = username.trim()
-                profile.keyPath = keyPath.trim()
-                profile.tunnelEnabled = tunnelEnabled
-                profile.tunnelType = if (tunnelRemote) "remote" else "local"
-                profile.tunnelLocalPort = localPort.trim().toIntOrNull() ?: 8080
-                profile.tunnelRemoteHost = remoteHost.trim()
-                profile.tunnelRemotePort = remotePort.trim().toIntOrNull() ?: 8080
-                onSave(profile)
+                val candidate = SshProfile()
+                if (existing != null) candidate.id = existing.id
+                candidate.nickname = nickname.trim()
+                candidate.host = host.trim()
+                candidate.port = port.trim().toIntOrNull() ?: 22
+                candidate.username = username.trim()
+                candidate.keyPath = keyPath.trim()
+                candidate.tunnelEnabled = tunnelEnabled
+                candidate.tunnelType = if (tunnelRemote) "remote" else "local"
+                candidate.tunnelLocalPort = localPort.trim().toIntOrNull() ?: 8080
+                candidate.tunnelRemoteHost = remoteHost.trim()
+                candidate.tunnelRemotePort = remotePort.trim().toIntOrNull() ?: 8080
+                try {
+                    candidate.validate()
+                } catch (e: IllegalArgumentException) {
+                    error = e.message ?: "Invalid SSH profile"
+                    return@TextButton
+                }
+                onSave(candidate)
             }) { Text("Save") }
         },
         dismissButton = {

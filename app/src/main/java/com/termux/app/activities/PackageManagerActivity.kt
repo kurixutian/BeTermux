@@ -2,6 +2,7 @@ package com.termux.app.activities
 
 import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.clickable
@@ -85,6 +86,21 @@ private data class PkgEntry(val name: String, val version: String?, val descript
 
 private const val TAB_INSTALLED = 0
 private const val TAB_AVAILABLE = 1
+
+private val PACKAGE_NAME_REGEX = Regex("^[a-zA-Z0-9][a-zA-Z0-9.+_-]*$")
+
+internal fun isValidPackageName(name: String): Boolean = PACKAGE_NAME_REGEX.matches(name)
+
+private fun shellQuote(value: String): String = "'" + value.replace("'", "'\\''") + "'"
+
+internal fun buildPackageCommand(action: String, name: String): String? {
+    if (!isValidPackageName(name)) return null
+    return when (action) {
+        "install" -> "pkg install -y ${shellQuote(name)}\n"
+        "uninstall" -> "pkg uninstall ${shellQuote(name)}\n"
+        else -> null
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -232,11 +248,18 @@ private fun PackageManagerScreen(
     detail?.let { entry ->
         val installedTab = tab == TAB_INSTALLED
         val alreadyInstalled = installedTab || entry.name in installedNames
+        val validName = isValidPackageName(entry.name)
         val message = buildString {
             entry.version?.let { append("Version: $it\n\n") }
             entry.description?.takeIf { it.isNotEmpty() }?.let { append("$it\n\n") }
             append("Repository: Termux Package Repository\npkg.termux.dev\n\n")
-            append(if (installedTab) "Command: pkg uninstall ${entry.name}" else "Command: pkg install ${entry.name}")
+            append(
+                when {
+                    !validName -> "Command unavailable: invalid package name"
+                    installedTab -> "Command: pkg uninstall ${shellQuote(entry.name)}"
+                    else -> "Command: pkg install -y ${shellQuote(entry.name)}"
+                }
+            )
         }
         AlertDialog(
             onDismissRequest = { detail = null },
@@ -247,7 +270,15 @@ private fun PackageManagerScreen(
                     TextButton(onClick = { detail = null; confirmUninstall = entry }) { Text("Uninstall") }
                 } else {
                     val label = if (alreadyInstalled) "Reinstall" else "Install"
-                    TextButton(onClick = { detail = null; onRunCommand("pkg install -y ${entry.name}\n") }) { Text(label) }
+                    TextButton(onClick = {
+                        val cmd = buildPackageCommand("install", entry.name)
+                        if (cmd == null) {
+                            Toast.makeText(context, "Invalid package name: ${entry.name}", Toast.LENGTH_LONG).show()
+                        } else {
+                            detail = null
+                            onRunCommand(cmd)
+                        }
+                    }) { Text(label) }
                 }
             },
             dismissButton = { TextButton(onClick = { detail = null }) { Text("Close") } },
@@ -260,7 +291,15 @@ private fun PackageManagerScreen(
             title = { Text("Uninstall ${entry.name}?") },
             text = { Text("This will remove the package from your Termux environment.") },
             confirmButton = {
-                TextButton(onClick = { confirmUninstall = null; onRunCommand("pkg uninstall ${entry.name}\n") }) { Text("Uninstall") }
+                TextButton(onClick = {
+                    val cmd = buildPackageCommand("uninstall", entry.name)
+                    if (cmd == null) {
+                        Toast.makeText(context, "Invalid package name: ${entry.name}", Toast.LENGTH_LONG).show()
+                    } else {
+                        confirmUninstall = null
+                        onRunCommand(cmd)
+                    }
+                }) { Text("Uninstall") }
             },
             dismissButton = { TextButton(onClick = { confirmUninstall = null }) { Text("Cancel") } },
         )

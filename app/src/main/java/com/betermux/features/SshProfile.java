@@ -29,18 +29,81 @@ public class SshProfile {
         tunnelRemotePort = 8080;
     }
 
+    public static String shellQuote(String value) {
+        String safe = value != null ? value : "";
+        return "'" + safe.replace("'", "'\\''") + "'";
+    }
+
+    public static void validateToken(String value, String fieldName, boolean allowEmpty) {
+        if (value == null || value.isEmpty()) {
+            if (!allowEmpty) {
+                throw new IllegalArgumentException(fieldName + " is required");
+            }
+            return;
+        }
+        if (value.startsWith("-")) {
+            throw new IllegalArgumentException(fieldName + " must not start with '-'");
+        }
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\0' || Character.isWhitespace(c)) {
+                throw new IllegalArgumentException(fieldName + " contains invalid characters");
+            }
+        }
+    }
+
+    private static void validatePort(int portValue, String fieldName, boolean allowZero) {
+        if (allowZero && portValue == 0) {
+            return;
+        }
+        if (portValue < 1 || portValue > 65535) {
+            throw new IllegalArgumentException(fieldName + " must be between 1 and 65535");
+        }
+    }
+
+    private static void validateKeyPath(String path) {
+        if (path == null || path.isEmpty()) {
+            return;
+        }
+        for (int i = 0; i < path.length(); i++) {
+            char c = path.charAt(i);
+            if (c == '\r' || c == '\n' || c == '\0') {
+                throw new IllegalArgumentException("Key path contains invalid characters");
+            }
+        }
+    }
+
+    public void validate() {
+        validateToken(host, "Host", false);
+        validatePort(port, "Port", true);
+        validateToken(username, "Username", true);
+        validateKeyPath(keyPath);
+        if (tunnelEnabled) {
+            validatePort(tunnelLocalPort, "Tunnel local port", false);
+            validatePort(tunnelRemotePort, "Tunnel remote port", false);
+            validateToken(tunnelRemoteHost, "Tunnel remote host", false);
+        }
+    }
+
     public String buildCommand() {
+        validate();
         StringBuilder cmd = new StringBuilder("ssh");
         cmd.append(" -o StrictHostKeyChecking=accept-new");
-        if (tunnelEnabled && tunnelRemoteHost != null && !tunnelRemoteHost.isEmpty()) {
+        if (tunnelEnabled) {
             String flag = "remote".equals(tunnelType) ? "-R" : "-L";
-            cmd.append(" ").append(flag).append(" ")
-               .append(tunnelLocalPort).append(":").append(tunnelRemoteHost)
-               .append(":").append(tunnelRemotePort);
+            String spec = tunnelLocalPort + ":" + tunnelRemoteHost + ":" + tunnelRemotePort;
+            cmd.append(" ").append(flag).append(" ").append(shellQuote(spec));
         }
-        if (port != 22) cmd.append(" -p ").append(port);
-        if (keyPath != null && !keyPath.isEmpty()) cmd.append(" -i ").append(keyPath);
-        cmd.append(" ").append(username).append("@").append(host);
+        if (port != 0 && port != 22) {
+            cmd.append(" -p ").append(port);
+        }
+        if (keyPath != null && !keyPath.isEmpty()) {
+            cmd.append(" -i ").append(shellQuote(keyPath));
+        }
+        String target = (username != null && !username.isEmpty())
+            ? (username + "@" + host)
+            : host;
+        cmd.append(" -- ").append(shellQuote(target));
         return cmd.toString();
     }
 

@@ -1,11 +1,14 @@
 package com.termux.app.activities
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -42,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -58,6 +62,7 @@ import com.betermux.compose.BeTermuxComposeTheme
 import com.betermux.compose.WarpThemeState
 import com.betermux.compose.outlinedMenuCard
 import com.betermux.theme.WarpChip
+import com.betermux.features.BackupRestoreManager
 import com.betermux.features.BeTermuxSettings
 import com.betermux.features.TextExpansionStore
 import com.betermux.theme.WarpBackground
@@ -68,7 +73,6 @@ import com.betermux.theme.WarpTopBar
 import com.betermux.update.UpdateHighlightsDialog
 import com.betermux.update.UpdateHost
 import com.betermux.update.UpdateManager
-import com.termux.app.TermuxActivity
 import com.termux.shared.android.PermissionUtils
 import com.termux.app.TermuxInstaller
 import com.termux.app.models.UserAction
@@ -89,10 +93,7 @@ import com.termux.shared.activities.ReportActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
-import java.io.InputStream
 
 /**
  * BeTermux settings, fully rewritten in Jetpack Compose (Phase 5), replacing
@@ -413,6 +414,19 @@ private fun FeaturesScreen(activity: Activity, onBack: () -> Unit) {
     var showRestartWarning by remember { mutableStateOf(false) }
 
     val zshInstalled = remember { File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin/zsh").exists() }
+    val allFilesAccessLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val granted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+        toast(context, if (granted) "Storage permission granted" else "Storage permission not granted")
+    }
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val granted = (results.isNotEmpty() && results.values.all { it }) ||
+            PermissionUtils.checkStoragePermission(context, true)
+        toast(context, if (granted) "Storage permission granted" else "Storage permission not granted")
+    }
 
     SettingsScaffold("Features", onBack) { mod ->
         Column(modifier = mod) {
@@ -449,7 +463,11 @@ private fun FeaturesScreen(activity: Activity, onBack: () -> Unit) {
 
             CategoryHeader("Permissions")
             NavRow("Grant Storage Permission", "Allow access to /sdcard and set up ~/storage symlinks") {
-                (activity as? TermuxActivity)?.requestStoragePermission(false)
+                requestStoragePermission(
+                    activity = activity,
+                    launchAllFilesSettings = { intent -> allFilesAccessLauncher.launch(intent) },
+                    launchLegacyPermissions = { perms -> storagePermissionLauncher.launch(perms) },
+                )
             }
             Spacer(Modifier.size(16.dp))
         }
@@ -692,24 +710,37 @@ private fun BackupScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf<String?>(null) }
+    var activeHandle by remember { mutableStateOf<BackupRestoreManager.OperationHandle?>(null) }
     var restoreUri by remember { mutableStateOf<Uri?>(null) }
     var restoreFull by remember { mutableStateOf<Boolean?>(null) }
 
-    val basicSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/gzip")) { uri ->
-        if (uri != null) scope.launch {
-            busy = "Backing up home…"
-            val err = withContext(Dispatchers.IO) { runBackup(context, uri, false) }
-            busy = null
+    DisposableEffect(Unit) {
+        onDispose { activeHandle?.cancel() }
+    }
+
+    fun launchBackup(uri: Uri, full: Boolean) {
+        if (activeHandle != null) return
+        val handle = BackupRestoreManager.OperationHandle()
+        activeHandle = handle
+        busy = if (full) "Backing up home + usr…" else "Backing up home…"
+        scope.launch {
+            val err = try {
+                withContext(Dispatchers.IO) {
+                    BackupRestoreManager.runBackup(context, uri, full, handle)
+                }
+            } finally {
+                if (activeHandle === handle) activeHandle = null
+                busy = null
+            }
             toast(context, if (err == null) "Backup complete" else "Backup failed: $err")
         }
     }
+
+    val basicSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/gzip")) { uri ->
+        if (uri != null) launchBackup(uri, false)
+    }
     val fullSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/gzip")) { uri ->
-        if (uri != null) scope.launch {
-            busy = "Backing up home + usr…"
-            val err = withContext(Dispatchers.IO) { runBackup(context, uri, true) }
-            busy = null
-            toast(context, if (err == null) "Backup complete" else "Backup failed: $err")
-        }
+        if (uri != null) launchBackup(uri, true)
     }
     val restorePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) { restoreUri = uri; restoreFull = null }
@@ -728,6 +759,11 @@ private fun BackupScreen(onBack: () -> Unit) {
         AlertDialog(
             onDismissRequest = {},
             confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { activeHandle?.cancel() }) {
+                    Text("Cancel")
+                }
+            },
             text = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     CircularProgressIndicator(modifier = Modifier.size(24.dp))
@@ -759,10 +795,19 @@ private fun BackupScreen(onBack: () -> Unit) {
             confirmButton = {
                 TextButton(onClick = {
                     restoreUri = null; restoreFull = null
+                    if (activeHandle != null) return@TextButton
+                    val handle = BackupRestoreManager.OperationHandle()
+                    activeHandle = handle
+                    busy = "Restoring…"
                     scope.launch {
-                        busy = "Restoring…"
-                        val err = withContext(Dispatchers.IO) { runRestore(context, uri, full) }
-                        busy = null
+                        val err = try {
+                            withContext(Dispatchers.IO) {
+                                BackupRestoreManager.runRestore(context, uri, full, handle)
+                            }
+                        } finally {
+                            if (activeHandle === handle) activeHandle = null
+                            busy = null
+                        }
                         toast(context, if (err == null) "Restore complete" else "Restore failed: $err")
                     }
                 }) { Text("Restore") }
@@ -912,72 +957,42 @@ private fun openAbout(context: Context) {
     ReportActivity.startReportActivity(context, reportInfo)
 }
 
-private fun getTarBinary(): String? {
-    val termuxTar = File(TermuxConstants.TERMUX_PREFIX_DIR_PATH, "bin/tar")
-    if (termuxTar.exists() && termuxTar.canExecute()) return termuxTar.absolutePath
-    val systemTar = File("/system/bin/tar")
-    if (systemTar.exists() && systemTar.canExecute()) return systemTar.absolutePath
-    return null
-}
+private fun requestStoragePermission(
+    activity: Activity,
+    launchAllFilesSettings: (Intent) -> Unit,
+    launchLegacyPermissions: (Array<String>) -> Unit,
+) {
+    val alreadyGranted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Environment.isExternalStorageManager()
+    } else {
+        PermissionUtils.checkStoragePermission(activity, true)
+    }
+    if (alreadyGranted) {
+        toast(activity, "Storage permission already granted")
+        return
+    }
 
-private fun runBackup(context: Context, uri: Uri, full: Boolean): String? {
-    return try {
-        val tar = getTarBinary() ?: return "tar binary not found"
-        val cmd = if (full) arrayOf(
-            tar, "-zcf", "-",
-            "-C", TermuxConstants.TERMUX_FILES_DIR_PATH, "./home", "./usr",
-        ) else arrayOf(
-            tar, "-zcf", "-",
-            "-C", TermuxConstants.TERMUX_HOME_DIR_PATH, ".",
+    val packageUri = Uri.parse("package:${activity.packageName}")
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val appAllFilesIntent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, packageUri)
+        if (runCatching { launchAllFilesSettings(appAllFilesIntent) }.isSuccess) return
+
+        val allFilesIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+        if (runCatching { launchAllFilesSettings(allFilesIntent) }.isSuccess) return
+    }
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+        val perms = arrayOf(
+            Manifest.permission.READ_EXTERNAL_STORAGE,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE,
         )
-        val p = Runtime.getRuntime().exec(cmd)
-        p.inputStream.use { input ->
-            context.contentResolver.openOutputStream(uri).use { out ->
-                if (out == null) return "Could not open output"
-                input.copyTo(out)
-            }
-        }
-        val errText = readStream(p.errorStream)
-        val exit = p.waitFor()
-        if (exit != 0) (errText.ifEmpty { "tar exited with code $exit" }) else null
-    } catch (e: Exception) {
-        e.message ?: "error"
+        if (runCatching { launchLegacyPermissions(perms) }.isSuccess) return
     }
-}
 
-private fun runRestore(context: Context, fileUri: Uri, full: Boolean): String? {
-    return try {
-        val tar = getTarBinary() ?: return "tar binary not found"
-        val filePath: String = if (fileUri.scheme == "content") {
-            val tmp = File(context.cacheDir, "restore_tmp.tar.gz")
-            context.contentResolver.openInputStream(fileUri).use { input ->
-                if (input == null) return "Could not open input"
-                FileOutputStream(tmp).use { out -> input.copyTo(out) }
-            }
-            tmp.absolutePath
-        } else {
-            fileUri.path ?: return "Invalid path"
-        }
-        val targetDir = if (full) TermuxConstants.TERMUX_FILES_DIR_PATH else TermuxConstants.TERMUX_HOME_DIR_PATH
-        val p = Runtime.getRuntime().exec(arrayOf(
-            tar, "-zxvf", filePath,
-            "-C", targetDir,
-        ))
-        val errText = readStream(p.errorStream)
-        val exit = p.waitFor()
-        if (exit != 0) errText else null
+    val appDetailsIntent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri)
+    try {
+        activity.startActivity(appDetailsIntent)
     } catch (e: Exception) {
-        e.message ?: "error"
+        toast(activity, "Unable to open storage permission settings: ${e.message ?: "error"}")
     }
-}
-
-private fun readStream(input: InputStream): String {
-    val baos = ByteArrayOutputStream()
-    val buf = ByteArray(4096)
-    while (true) {
-        val n = input.read(buf)
-        if (n < 0) break
-        baos.write(buf, 0, n)
-    }
-    return baos.toString()
 }

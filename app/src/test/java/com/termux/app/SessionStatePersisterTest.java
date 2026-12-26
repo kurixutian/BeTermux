@@ -91,4 +91,36 @@ public class SessionStatePersisterTest {
         Assert.assertEquals(backend.getId(), WorkspaceManager.workspaceForSession("restored-backend").getId());
         Assert.assertEquals(DEFAULT_WORKSPACE_ID, WorkspaceManager.workspaceForSession("restored-default").getId());
     }
+
+    @Test
+    public void buildResumeCommandQuotesArgumentsAndRejectsInjection() {
+        Assert.assertEquals(
+            "agy --conversation 'abc-123_def'",
+            SessionStatePersister.buildResumeCommandFromArgs(new String[]{"/usr/bin/agy"}, "abc-123_def")
+        );
+        Assert.assertEquals(
+            "agy -c",
+            SessionStatePersister.buildResumeCommandFromArgs(new String[]{"/usr/bin/agy"}, "-evil")
+        );
+        Assert.assertEquals(
+            "opencode --session 'sess;id'",
+            SessionStatePersister.buildResumeCommandFromArgs(new String[]{"opencode", "-s", "sess;id"}, null)
+        );
+        Assert.assertEquals(
+            "opencode --session 'a'\\''b'",
+            SessionStatePersister.buildResumeCommandFromArgs(new String[]{"opencode", "--session", "a'b"}, null)
+        );
+        Assert.assertEquals(
+            "",
+            SessionStatePersister.buildResumeCommandFromArgs(new String[]{"opencode", "--session", "-oInject"}, null)
+        );
+        Assert.assertEquals(
+            "",
+            SessionStatePersister.buildResumeCommandFromArgs(new String[]{"codex", "-r", "bad\nid"}, null)
+        );
+        Assert.assertEquals(
+            "gemini -r 'thread_1'",
+            SessionStatePersister.buildResumeCommandFromArgs(new String[]{"node", "/bin/gemini", "-r", "thread_1"}, null)
+        );
+    }
 }

@@ -14,6 +14,35 @@ ext {
     packageVariant = System.getenv("TERMUX_PACKAGE_VARIANT") ?: "apt-android-7" // Default: "apt-android-7"
 }
 
+def keystoreProperties = new Properties()
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+}
+
+def signingProp = { String propKey, String envKey, boolean trimValue = false ->
+    def propVal = keystoreProperties.getProperty(propKey)
+    if (propVal != null && !propVal.isEmpty()) {
+        return trimValue ? propVal.trim() : propVal
+    }
+    def envVal = System.getenv(envKey)
+    if (envVal != null && !envVal.isEmpty()) {
+        return trimValue ? envVal.trim() : envVal
+    }
+    return null
+}
+
+def betermuxStoreFilePath = signingProp("storeFile", "BETERMUX_STORE_FILE", true)
+def betermuxKeyAlias = signingProp("keyAlias", "BETERMUX_KEY_ALIAS", true)
+def betermuxStorePassword = signingProp("storePassword", "BETERMUX_STORE_PASSWORD", false)
+def betermuxKeyPassword = signingProp("keyPassword", "BETERMUX_KEY_PASSWORD", false)
+def betermuxStoreFile = betermuxStoreFilePath ? rootProject.file(betermuxStoreFilePath) : null
+def hasBetermuxSigning = betermuxStoreFile != null && betermuxStoreFile.exists() &&
+        betermuxKeyAlias != null && betermuxStorePassword != null && betermuxKeyPassword != null
+if (!hasBetermuxSigning) {
+    logger.warn("BeTermux signing config incomplete (missing keystore.properties or BETERMUX_* env vars, or storeFile not found). Release/demo builds will be unsigned and debug builds will use the default Android debug keystore. See keystore.properties.example.")
+}
+
 android {
     namespace "com.termux"
 
@@ -83,23 +112,27 @@ android {
     }
 
     signingConfigs {
-        debug {
-            storeFile file('testkey_untrusted.jks')
-            keyAlias 'alias'
-            storePassword 'xrj45yWGLbsO7W0v'
-            keyPassword 'xrj45yWGLbsO7W0v'
-        }
-        release {
-            storeFile file('testkey_untrusted.jks')
-            keyAlias 'alias'
-            storePassword 'xrj45yWGLbsO7W0v'
-            keyPassword 'xrj45yWGLbsO7W0v'
+        if (hasBetermuxSigning) {
+            debug {
+                storeFile betermuxStoreFile
+                keyAlias betermuxKeyAlias
+                storePassword betermuxStorePassword
+                keyPassword betermuxKeyPassword
+            }
+            release {
+                storeFile betermuxStoreFile
+                keyAlias betermuxKeyAlias
+                storePassword betermuxStorePassword
+                keyPassword betermuxKeyPassword
+            }
         }
     }
 
     buildTypes {
         release {
-            signingConfig signingConfigs.release
+            if (hasBetermuxSigning) {
+                signingConfig signingConfigs.release
+            }
             minifyEnabled false
             shrinkResources false
             debuggable false
@@ -109,13 +142,17 @@ android {
         }
 
         debug {
-            signingConfig signingConfigs.debug
+            if (hasBetermuxSigning) {
+                signingConfig signingConfigs.debug
+            }
             buildConfigField "boolean", "IS_DEMO", "false"
         }
 
         demo {
             initWith release
-            signingConfig signingConfigs.release
+            if (hasBetermuxSigning) {
+                signingConfig signingConfigs.release
+            }
             debuggable false
             minifyEnabled false
             buildConfigField "boolean", "IS_DEMO", "false"
@@ -228,25 +265,37 @@ def validateVersionName(String versionName) {
         throw new GradleException("The versionName '"  + versionName + "' is not a valid version as per semantic version '2.0.0' spec in the format 'major.minor.patch(-prerelease)(+buildmetadata)'. https://semver.org/spec/v2.0.0.html.")
 }
 
-def downloadBootstrap(String arch, String expectedChecksum, String version) {
+def downloadBootstrap(String arch, String expectedChecksum, String version, File baseDir) {
     def localUrl = "src/main/cpp/bootstrap-" + arch + ".zip"
-    def file = new File(projectDir, localUrl)
+    def file = new File(baseDir, localUrl)
     if (file.exists() && file.length() > 1000000) {
         return
     }
 
     def digest = java.security.MessageDigest.getInstance("SHA-256")
-    def remoteUrl = "https://github.com/termux/termux-packages/releases/download/bootstrap-2026.02.12-r1%2Bapt.android-7/bootstrap-" + arch + ".zip"
+    def remoteUrl = "https://github.com/termux/termux-packages/releases/download/bootstrap-" + version + "/bootstrap-" + arch + ".zip"
     logger.quiet("Downloading " + remoteUrl + " ...")
 
     file.parentFile.mkdirs()
-    def out = new BufferedOutputStream(new FileOutputStream(file))
-
-    def connection = new URL(remoteUrl).openConnection()
-    connection.setInstanceFollowRedirects(true)
-    def digestStream = new java.security.DigestInputStream(connection.inputStream, digest)
-    out << digestStream
-    out.close()
+    def verified = false
+    try {
+        def connection = new URL(remoteUrl).openConnection()
+        connection.setInstanceFollowRedirects(true)
+        new BufferedOutputStream(new FileOutputStream(file)).withCloseable { out ->
+            new java.security.DigestInputStream(connection.inputStream, digest).withCloseable { digestStream ->
+                out << digestStream
+            }
+        }
+        def actualChecksum = digest.digest().collect { String.format("%02x", it & 0xff) }.join()
+        if (!actualChecksum.equalsIgnoreCase(expectedChecksum)) {
+            throw new GradleException("SHA-256 mismatch for bootstrap-" + arch + ".zip: expected " + expectedChecksum + ", got " + actualChecksum)
+        }
+        verified = true
+    } finally {
+        if (!verified && file.exists()) {
+            file.delete()
+        }
+    }
 }
 
 clean {
@@ -257,21 +306,25 @@ clean {
     }
 }
 
+def selectedPackageVariant = project.ext.packageVariant
+def appProjectDir = projectDir
+
 task downloadBootstraps() {
+    notCompatibleWithConfigurationCache("Downloads Termux bootstrap zips directly using URL/File I/O")
     doLast {
-        def packageVariant = project.ext.packageVariant
+        def packageVariant = selectedPackageVariant
         if (packageVariant == "apt-android-7") {
             def version = "2026.02.12-r1" + "%2B" + "apt.android-7"
-            downloadBootstrap("aarch64", "f73ee7d55630ae710c977691cd5157f3e27ac6563cc233298781cad0754acadd", version)
-            downloadBootstrap("arm", "dcef1a43fbf9daf4d89d8b2d8ae3ed34d8dba30acb401cd0f546aa48980936db", version)
-            downloadBootstrap("i686", "55b13765952279f2feffc13ce2291693c41501e79c5bb37b4986493ce36143be", version)
-            downloadBootstrap("x86_64", "2c6948a605205a39abe9fa2a079d6666048233cfd59a4896754ed910792b7c3c", version)
+            downloadBootstrap("aarch64", "f73ee7d55630ae710c977691cd5157f3e27ac6563cc233298781cad0754acadd", version, appProjectDir)
+            downloadBootstrap("arm", "dcef1a43fbf9daf4d89d8b2d8ae3ed34d8dba30acb401cd0f546aa48980936db", version, appProjectDir)
+            downloadBootstrap("i686", "55b13765952279f2feffc13ce2291693c41501e79c5bb37b4986493ce36143be", version, appProjectDir)
+            downloadBootstrap("x86_64", "2c6948a605205a39abe9fa2a079d6666048233cfd59a4896754ed910792b7c3c", version, appProjectDir)
         } else if (packageVariant == "apt-android-5") {
             def version = "2022.04.28-r6" + "+" + packageVariant
-            downloadBootstrap("aarch64", "913609d439415c828c5640be1b0561467e539cb1c7080662decaaca2fb4820e7", version)
-            downloadBootstrap("arm", "26bfb45304c946170db69108e5eb6e3641aad751406ce106c80df80cad2eccf8", version)
-            downloadBootstrap("i686", "46dcfeb5eef67ba765498db9fe4c50dc4690805139aa0dd141a9d8ee0693cd27", version)
-            downloadBootstrap("x86_64", "615b590679ee6cd885b7fd2ff9473c845e920f9b422f790bb158c63fe42b8481", version)
+            downloadBootstrap("aarch64", "913609d439415c828c5640be1b0561467e539cb1c7080662decaaca2fb4820e7", version, appProjectDir)
+            downloadBootstrap("arm", "26bfb45304c946170db69108e5eb6e3641aad751406ce106c80df80cad2eccf8", version, appProjectDir)
+            downloadBootstrap("i686", "46dcfeb5eef67ba765498db9fe4c50dc4690805139aa0dd141a9d8ee0693cd27", version, appProjectDir)
+            downloadBootstrap("x86_64", "615b590679ee6cd885b7fd2ff9473c845e920f9b422f790bb158c63fe42b8481", version, appProjectDir)
         } else {
             throw new GradleException("Unsupported TERMUX_PACKAGE_VARIANT \"" + packageVariant + "\"")
         }
