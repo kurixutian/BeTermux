@@ -2,6 +2,8 @@ package com.betermux.theme
 
 import android.content.Context
 import android.provider.Settings
+import androidx.compose.ui.graphics.Color
+import com.betermux.compose.buildWarpColorScheme
 import com.betermux.features.BeTermuxColorTheme
 import com.betermux.features.BeTermuxTheme
 import org.junit.Assert.assertEquals
@@ -150,5 +152,45 @@ class CuratedThemesTest {
 
         Settings.Global.putFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
         assertFalse(MotionPreferences.shouldReduceMotion(context))
+    }
+
+    @Test
+    fun colorSchemeOnPrimaryAndOnPrimaryContainerMeetWcagAaForAllThemesAndAccents() {
+        for (palette in CuratedThemes.ALL) {
+            for (accentInt in BeTermuxTheme.COLORS) {
+                val accent = Color(accentInt)
+                val scheme = buildWarpColorScheme(palette, accent)
+
+                val solidRatio = CuratedThemes.contrastRatio(scheme.onPrimary, scheme.primary)
+                assertTrue(
+                    "${palette.key} onPrimary vs #${Integer.toHexString(accentInt)} ratio=$solidRatio",
+                    solidRatio >= 4.5,
+                )
+
+                val effectiveContainer = CuratedThemes.compositeOverOpaque(
+                    scheme.primaryContainer,
+                    palette.surfaceElevated,
+                )
+                val containerRatio = CuratedThemes.contrastRatio(
+                    scheme.onPrimaryContainer,
+                    effectiveContainer,
+                )
+                assertTrue(
+                    "${palette.key} onPrimaryContainer vs #${Integer.toHexString(accentInt)} ratio=$containerRatio",
+                    containerRatio >= 4.5,
+                )
+
+                // Guard against default M3 purple fallbacks on container slots
+                assertEquals(palette.surfaceInteractive, scheme.secondaryContainer)
+                assertEquals(palette.surfaceInteractive, scheme.surfaceContainerHighest)
+            }
+        }
+    }
+
+    @Test
+    fun solarizedDarkTerminalForegroundMatchesComposePalette() {
+        val props = BeTermuxColorTheme.getThemeContent(CuratedThemes.KEY_SOLARIZED_DARK)
+        assertTrue(props.contains("foreground=#faf9f6"))
+        assertEquals(0xFFFAF9F6.toInt(), BeTermuxColorTheme.getForegroundColorInt(CuratedThemes.KEY_SOLARIZED_DARK))
     }
 }

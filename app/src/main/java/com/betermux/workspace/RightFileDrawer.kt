@@ -170,7 +170,9 @@ fun RightFileDrawer(
         if (onShowMessage != null) {
             onShowMessage.invoke(msg)
         } else {
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
         }
     }
 

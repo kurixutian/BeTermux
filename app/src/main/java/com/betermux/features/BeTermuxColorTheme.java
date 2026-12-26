@@ -59,7 +59,7 @@ public class BeTermuxColorTheme {
     // Solarized Dark — calibrated palette with readable warm-white foreground
     private static final String THEME_SOLARIZED_DARK =
         "background=#002b36\n" +
-        "foreground=#fdf6e3\n" +
+        "foreground=#faf9f6\n" +
         "cursor=#268bd2\n" +
         "color0=#073642\n" +
         "color1=#dc322f\n" +
@@ -157,6 +157,10 @@ public class BeTermuxColorTheme {
 
     public static int getSurfaceColorInt(String key) {
         return getPreviewColors(key)[2];
+    }
+
+    public static int getForegroundColorInt(String key) {
+        return getPreviewColors(key)[1];
     }
 
     public static int getSurfaceElevatedColorInt(String key) {

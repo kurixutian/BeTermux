@@ -61,9 +61,9 @@ import com.betermux.compose.BeTermuxComposeTheme
 import com.betermux.features.BeTermuxSettings
 import com.betermux.features.SshProfile
 import com.betermux.features.SshProfileStore
-import com.betermux.theme.WarpBackground
 import com.betermux.theme.WarpCard
-import com.betermux.theme.WarpTopBar
+import com.betermux.theme.WarpScaffold
+import com.betermux.theme.WarpSwitch
 
 /**
  * SSH connection / port-forward profile manager.
@@ -138,8 +138,20 @@ private fun SshManagerScreen(
         return saved
     }
 
-    WarpBackground {
-        Box(modifier = Modifier.fillMaxSize()) {
+    WarpScaffold(
+        title = "SSH Manager",
+        onBack = onBack,
+        actions = {
+            IconButton(onClick = { editorProfile = null; showEditor = true }) {
+                Icon(Icons.Filled.Add, contentDescription = "Add profile")
+            }
+        },
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+        ) {
             if (profiles.isEmpty()) {
                 Column(
                     modifier = Modifier.fillMaxSize().padding(32.dp),
@@ -172,7 +184,7 @@ private fun SshManagerScreen(
                         contentPadding = androidx.compose.foundation.layout.PaddingValues(
                             start = 12.dp,
                             end = 12.dp,
-                            top = 88.dp,
+                            top = 12.dp,
                             bottom = 24.dp,
                         ),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -187,16 +199,6 @@ private fun SshManagerScreen(
                         }
                     }
                 }
-                WarpTopBar(
-                    title = "SSH Manager",
-                    onBack = onBack,
-                    modifier = Modifier.align(Alignment.TopCenter),
-                    actions = {
-                        IconButton(onClick = { editorProfile = null; showEditor = true }) {
-                            Icon(Icons.Filled.Add, contentDescription = "Add profile")
-                        }
-                    },
-                )
         }
     }
 
@@ -362,7 +364,7 @@ private fun SshEditorDialog(
                 HorizontalDivider()
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Text("Port forwarding", modifier = Modifier.weight(1f))
-                    Switch(checked = tunnelEnabled, onCheckedChange = { tunnelEnabled = it })
+                    WarpSwitch(checked = tunnelEnabled, onCheckedChange = { tunnelEnabled = it })
                 }
 
                 if (tunnelEnabled) {

@@ -46,11 +46,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.betermux.compose.BeTermuxComposeTheme
 import com.betermux.features.BeTermuxSettings
-import com.betermux.theme.WarpBackground
 import com.betermux.theme.WarpCard
+import com.betermux.theme.WarpScaffold
 import com.betermux.theme.WarpSegmentedBar
 import com.betermux.theme.WarpSegmentedItem
-import com.betermux.theme.WarpTopBar
 import com.termux.app.TermuxActivity
 import com.termux.shared.termux.TermuxConstants
 import kotlinx.coroutines.Dispatchers
@@ -140,13 +139,16 @@ private fun PackageManagerScreen(
         if (q.isEmpty()) source else source.filter { it.name.lowercase(Locale.ROOT).contains(q) }
     }
 
-    WarpBackground {
-        androidx.compose.foundation.layout.Box(modifier = Modifier.fillMaxSize()) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(top = 84.dp),
-            ) {
+    WarpScaffold(
+        title = "Package Manager",
+        onBack = onBack,
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(top = 6.dp),
+        ) {
                 WarpSegmentedBar(
                     selectedIndex = tab,
                     onSelect = { tab = it; query = "" },
@@ -235,12 +237,6 @@ private fun PackageManagerScreen(
                             }
                         }
                     }
-                }
-                WarpTopBar(
-                    title = "Package Manager",
-                    onBack = onBack,
-                    modifier = Modifier.align(Alignment.TopCenter),
-                )
         }
     }
 

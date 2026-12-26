@@ -30,7 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
+import com.betermux.theme.WarpSwitch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -400,7 +400,7 @@ fun AntigravityQuotaDialog(
                             fontSize = 12.5.sp,
                             modifier = Modifier.weight(1f)
                         )
-                        Switch(
+                        WarpSwitch(
                             checked = state.notificationsEnabled,
                             onCheckedChange = {
                                 AntigravityQuotaManager.setNotificationsEnabled(context, it)

@@ -85,6 +85,9 @@ import com.betermux.theme.BackgroundImageStore
 import com.betermux.theme.LocalWarpPalette
 import com.betermux.theme.WarpBackground
 import com.betermux.theme.WarpCard
+import com.betermux.theme.WarpDropdownMenu
+import com.betermux.theme.WarpRadius
+import com.betermux.theme.WarpScaffold
 import com.betermux.theme.WarpTopBar
 import kotlinx.coroutines.launch
 
@@ -145,20 +148,34 @@ private fun ThemePickerScreen(onBack: () -> Unit) {
         }
     }
 
-    WarpBackground {
-        Box(modifier = Modifier.fillMaxSize()) {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                    start = 10.dp,
-                    end = 10.dp,
-                    top = 88.dp,
-                    bottom = 24.dp,
-                ),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+    WarpScaffold(
+        title = "Themes & Colors",
+        onBack = onBack,
+        actions = {
+            Box {
+                IconButton(onClick = { overflowOpen = true }) {
+                    Icon(Icons.Filled.MoreVert, contentDescription = "More")
+                }
+                WarpDropdownMenu(expanded = overflowOpen, onDismissRequest = { overflowOpen = false }) {
+                    DropdownMenuItem(text = { Text("Custom Theme") }, onClick = { overflowOpen = false; showScope = true })
+                }
+            }
+        },
+    ) { innerPadding ->
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(3),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                start = 10.dp,
+                end = 10.dp,
+                top = 8.dp,
+                bottom = 24.dp,
+            ),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
             item(span = { GridItemSpan(maxLineSpan) }) { SectionHeader("Layout") }
 
             item(span = { GridItemSpan(maxLineSpan) }) {
@@ -345,22 +362,6 @@ private fun ThemePickerScreen(onBack: () -> Unit) {
                 )
             }
         }
-            WarpTopBar(
-                title = "Themes & Colors",
-                onBack = onBack,
-                modifier = Modifier.align(Alignment.TopCenter),
-                actions = {
-                    Box {
-                        IconButton(onClick = { overflowOpen = true }) {
-                            Icon(Icons.Filled.MoreVert, contentDescription = "More")
-                        }
-                        DropdownMenu(expanded = overflowOpen, onDismissRequest = { overflowOpen = false }, modifier = Modifier.outlinedMenuCard()) {
-                            DropdownMenuItem(text = { Text("Custom Theme") }, onClick = { overflowOpen = false; showScope = true })
-                        }
-                    }
-                },
-            )
-        }
     }
 
     // Scope chooser for the custom terminal-theme editor
@@ -413,7 +414,7 @@ private fun LayoutChoiceRow(
     accent: Int,
     onSelect: (String) -> Unit,
 ) {
-    val onAccent = if (androidx.core.graphics.ColorUtils.calculateLuminance(accent) > 0.45) Color(0xFF121210) else Color.White
+    val onAccent = MaterialTheme.colorScheme.onPrimary
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -422,7 +423,7 @@ private fun LayoutChoiceRow(
         Text(label, modifier = Modifier.width(96.dp), style = MaterialTheme.typography.bodyLarge)
         options.forEach { (value, title) ->
             val active = value == selected
-            val shape = RoundedCornerShape(20.dp)
+            val shape = RoundedCornerShape(WarpRadius.pill)
             Box(
                 modifier = Modifier
                     .weight(1f)

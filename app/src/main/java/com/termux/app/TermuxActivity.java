@@ -721,12 +721,28 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
     private void applyAccentColor() {
         int color = BeTermuxTheme.getAccentColor(this);
+        String themeKey = BeTermuxColorTheme.getCurrentTheme(this);
+        int bgColor = BeTermuxColorTheme.getBackgroundColorInt(themeKey);
+        int fgColor = BeTermuxColorTheme.getForegroundColorInt(themeKey);
+        int keySurface = BeTermuxColorTheme.getSurfaceColorInt(themeKey);
+
+        // Sync system bars, window backdrop, and toolbar container to active curated theme
+        android.view.Window window = getWindow();
+        if (window != null) {
+            window.setStatusBarColor(bgColor);
+            window.setNavigationBarColor(bgColor);
+            View decor = window.getDecorView();
+            if (decor != null) decor.setBackgroundColor(bgColor);
+        }
+        View toolbarPager = findViewById(R.id.terminal_toolbar_view_pager);
+        if (toolbarPager != null) {
+            toolbarPager.setBackgroundColor(keySurface);
+        }
 
         // Extra keys active styling
         if (mExtraKeysView != null && mTermuxTerminalExtraKeys != null) {
             int activeBg = androidx.core.graphics.ColorUtils.setAlphaComponent(color, 0x44);
-            int keySurface = BeTermuxColorTheme.getSurfaceColorInt(BeTermuxColorTheme.getCurrentTheme(this));
-            mExtraKeysView.setButtonColors(0xFFFAF9F6, color, keySurface, activeBg);
+            mExtraKeysView.setButtonColors(fgColor, color, keySurface, activeBg);
             mExtraKeysView.reload(mTermuxTerminalExtraKeys.getExtraKeysInfo(), mTerminalToolbarDefaultHeight);
         }
 

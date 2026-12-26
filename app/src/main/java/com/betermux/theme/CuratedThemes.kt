@@ -136,4 +136,54 @@ object CuratedThemes {
         val darker = min(l1, l2)
         return (lighter + 0.05) / (darker + 0.05)
     }
+
+    /** Porter-Duff srcOver composite of translucent [foreground] over opaque [background]. */
+    fun compositeOverOpaque(foreground: Color, background: Color): Color {
+        val a = foreground.alpha.coerceIn(0f, 1f)
+        val inv = 1f - a
+        return Color(
+            red = (foreground.red * a + background.red * inv).coerceIn(0f, 1f),
+            green = (foreground.green * a + background.green * inv).coerceIn(0f, 1f),
+            blue = (foreground.blue * a + background.blue * inv).coerceIn(0f, 1f),
+            alpha = 1f,
+        )
+    }
+
+    /**
+     * Chooses whichever of [darkOption] or [lightOption] achieves higher WCAG contrast on [background].
+     * If neither meets WCAG AA (4.5:1) — e.g. Solarized Blue on `#002B36` — falls back to pure
+     * black/white so solid accent buttons and switches stay legible.
+     */
+    fun pickOnColor(
+        background: Color,
+        darkOption: Color = Color(0xFF121210),
+        lightOption: Color = Color(0xFFFAF9F6),
+    ): Color {
+        val darkRatio = contrastRatio(darkOption, background)
+        val lightRatio = contrastRatio(lightOption, background)
+        val preferred = if (darkRatio >= lightRatio) darkOption else lightOption
+        val preferredRatio = max(darkRatio, lightRatio)
+        if (preferredRatio >= 4.5) return preferred
+
+        val blackRatio = contrastRatio(Color.Black, background)
+        val whiteRatio = contrastRatio(Color.White, background)
+        val fallback = if (blackRatio >= whiteRatio) Color.Black else Color.White
+        val fallbackRatio = max(blackRatio, whiteRatio)
+        return if (fallbackRatio > preferredRatio) fallback else preferred
+    }
+
+    /**
+     * Picks a high-contrast foreground for a translucent container tint composited over dark chrome.
+     * Prefers [preferredText] (e.g. `palette.textPrimary`) unless [accent] itself is already bright
+     * enough against the composited background AND requested via [tintPreferred].
+     */
+    fun resolveOnContainer(
+        containerTint: Color,
+        backdrop: Color,
+        lightText: Color,
+        darkText: Color = Color(0xFF121210),
+    ): Color {
+        val effectiveBg = compositeOverOpaque(containerTint, backdrop)
+        return pickOnColor(effectiveBg, darkOption = darkText, lightOption = lightText)
+    }
 }

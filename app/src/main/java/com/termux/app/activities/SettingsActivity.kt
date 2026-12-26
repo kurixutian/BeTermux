@@ -16,6 +16,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -62,6 +63,9 @@ import com.betermux.compose.BeTermuxComposeTheme
 import com.betermux.compose.WarpThemeState
 import com.betermux.compose.outlinedMenuCard
 import com.betermux.theme.WarpChip
+import com.betermux.theme.WarpDropdownMenu
+import com.betermux.theme.WarpScaffold
+import com.betermux.theme.WarpSwitch
 import com.betermux.features.BackupRestoreManager
 import com.betermux.features.BeTermuxSettings
 import com.betermux.features.TextExpansionStore
@@ -155,20 +159,17 @@ private fun SettingsRoot(activity: Activity, initialRoute: Route = Route.ROOT) {
 
 @Composable
 private fun SettingsScaffold(title: String, onBack: () -> Unit, content: @Composable (Modifier) -> Unit) {
-    WarpBackground {
-        Box(modifier = Modifier.fillMaxSize()) {
-            content(
-                Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(top = 88.dp, bottom = 24.dp),
-            )
-            WarpTopBar(
-                title = title,
-                onBack = onBack,
-                modifier = Modifier.align(Alignment.TopCenter),
-            )
-        }
+    WarpScaffold(
+        title = title,
+        onBack = onBack,
+    ) { innerPadding ->
+        content(
+            Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(top = 8.dp, bottom = 24.dp),
+        )
     }
 }
 
@@ -213,7 +214,7 @@ private fun SwitchRow(title: String, summary: String?, checked: Boolean, enabled
                 Text(title, style = MaterialTheme.typography.bodyLarge)
                 summary?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
             }
-            Switch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
+            WarpSwitch(checked = checked, onCheckedChange = onCheckedChange, enabled = enabled)
         }
     }
 }
@@ -239,7 +240,7 @@ private fun KeepAliveSwitch(activity: Activity) {
     var checked by remember { mutableStateOf(BeTermuxSettings.isKeepAliveInBackground(context)) }
     SwitchRow(
         title = "Keep alive in background",
-        summary = "Hold a foreground wake lock while sessions run so the app survives when you launch a game. Turn off to save battery.",
+        summary = "Hold a foreground wake lock while sessions run so Android doesn't kill them when you switch apps or launch a game. Turn off to save battery.",
         checked = checked,
     ) {
         checked = it
@@ -261,7 +262,7 @@ private fun LogLevelRow(context: Context, current: Int, onSelect: (Int) -> Unit)
     val idx = values.indexOf(value.toString()).coerceAtLeast(0)
     Box {
         NavRow(title = "Log level", summary = labels.getOrNull(idx)) { expanded = true }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }, modifier = Modifier.outlinedMenuCard()) {
+        WarpDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             values.forEachIndexed { i, v ->
                 if (i > 0) MenuItemDivider()
                 DropdownMenuItem(text = { Text(labels.getOrElse(i) { v }) }, onClick = {
@@ -487,45 +488,6 @@ private fun FeaturesScreen(activity: Activity, onBack: () -> Unit) {
 }
 
 @Composable
-private fun BlockViewSwitch(context: Context) {
-    var enabled by remember { mutableStateOf(BeTermuxSettings.isBlockViewEnabled(context)) }
-    SwitchRow(
-        title = "Block View",
-        summary = "Group commands and outputs into navigable blocks with sticky headers",
-        checked = enabled,
-        onCheckedChange = {
-            enabled = it
-            BeTermuxSettings.setBlockViewEnabled(context, it)
-        }
-    )
-}
-
-@Composable
-private fun InputPositionSelector(context: Context) {
-    val options = remember {
-        listOf(
-            BeTermuxSettings.INPUT_POSITION_BOTTOM to "Bottom (Default)",
-            BeTermuxSettings.INPUT_POSITION_TOP to "Top"
-        )
-    }
-    var selected by remember { mutableStateOf(BeTermuxSettings.getInputBarPosition(context)) }
-    val selectedIndex = options.indexOfFirst { it.first == selected }.coerceAtLeast(0)
-    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 10.dp)) {
-        Text("Input Bar Position", style = MaterialTheme.typography.titleSmall)
-        Spacer(Modifier.size(6.dp))
-        WarpSegmentedBar(
-            items = options.map { WarpSegmentedItem(it.second) },
-            selectedIndex = selectedIndex,
-            onSelect = { index ->
-                val chosen = options.getOrNull(index)?.first ?: return@WarpSegmentedBar
-                selected = chosen
-                BeTermuxSettings.setInputBarPosition(context, chosen)
-            }
-        )
-    }
-}
-
-@Composable
 private fun UiZoomSelector(context: Context) {
     var zoomPercent by remember { mutableStateOf(BeTermuxSettings.getUiZoomPercent(context)) }
     val presets = remember { listOf(85, 100, 115, 130) }
@@ -545,7 +507,9 @@ private fun UiZoomSelector(context: Context) {
         }
         Spacer(Modifier.size(6.dp))
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {

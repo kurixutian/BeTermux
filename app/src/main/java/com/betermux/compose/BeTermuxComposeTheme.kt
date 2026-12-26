@@ -1,6 +1,7 @@
 package com.betermux.compose
 
 import android.content.Context
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
@@ -11,7 +12,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -23,6 +23,7 @@ import com.betermux.features.BeTermuxSettings
 import com.betermux.features.BeTermuxTheme
 import com.betermux.theme.CuratedThemes
 import com.betermux.theme.LocalWarpPalette
+import com.betermux.theme.WarpPalette
 
 /** Observable invalidation counter so XML/Java theme changes recompose Compose screens live. */
 object WarpThemeState {
@@ -36,6 +37,33 @@ object WarpThemeState {
 }
 
 private val WarpTypography = Typography(
+    displaySmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 28.sp,
+        lineHeight = 34.sp,
+        letterSpacing = (-0.25).sp,
+    ),
+    headlineLarge = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 26.sp,
+        lineHeight = 32.sp,
+        letterSpacing = (-0.2).sp,
+    ),
+    headlineMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 22.sp,
+        lineHeight = 28.sp,
+        letterSpacing = (-0.15).sp,
+    ),
+    headlineSmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 18.sp,
+        lineHeight = 24.sp,
+    ),
     titleLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.SemiBold,
@@ -64,14 +92,20 @@ private val WarpTypography = Typography(
     bodyMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
-        fontSize = 13.5.sp,
-        lineHeight = 19.sp,
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
     ),
     bodySmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
         lineHeight = 16.sp,
+    ),
+    labelLarge = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
     ),
     labelMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -89,6 +123,67 @@ private val WarpTypography = Typography(
 )
 
 /**
+ * Pure helper building the complete Material 3 [ColorScheme] from a [WarpPalette] and [accent].
+ * Populates every container/scrim slot to prevent default M3 purple fallbacks and computes
+ * WCAG-compliant foreground colors for both solid accents and translucent containers.
+ */
+internal fun buildWarpColorScheme(palette: WarpPalette, accent: Color): ColorScheme {
+    val darkOn = palette.background
+    val lightOn = palette.textPrimary
+    val onAccent = CuratedThemes.pickOnColor(accent, darkOption = darkOn, lightOption = lightOn)
+    val primaryContainer = accent.copy(alpha = 0.18f)
+    val onPrimaryContainer = CuratedThemes.resolveOnContainer(
+        containerTint = primaryContainer,
+        backdrop = palette.surfaceElevated,
+        lightText = lightOn,
+        darkText = darkOn,
+    )
+    val onSecondary = CuratedThemes.pickOnColor(palette.info, darkOption = darkOn, lightOption = lightOn)
+    val onTertiary = CuratedThemes.pickOnColor(palette.success, darkOption = darkOn, lightOption = lightOn)
+    val onError = CuratedThemes.pickOnColor(palette.error, darkOption = darkOn, lightOption = lightOn)
+    val errorContainer = palette.error.copy(alpha = 0.18f)
+    val onErrorContainer = CuratedThemes.resolveOnContainer(
+        containerTint = errorContainer,
+        backdrop = palette.surfaceElevated,
+        lightText = lightOn,
+        darkText = darkOn,
+    )
+
+    return darkColorScheme(
+        primary = accent,
+        onPrimary = onAccent,
+        primaryContainer = primaryContainer,
+        onPrimaryContainer = onPrimaryContainer,
+        secondary = palette.info,
+        onSecondary = onSecondary,
+        secondaryContainer = palette.surfaceInteractive,
+        onSecondaryContainer = palette.textPrimary,
+        tertiary = palette.success,
+        onTertiary = onTertiary,
+        tertiaryContainer = palette.surfaceElevated,
+        onTertiaryContainer = palette.success,
+        background = palette.background,
+        onBackground = palette.textPrimary,
+        surface = palette.surface,
+        onSurface = palette.textPrimary,
+        surfaceVariant = palette.surfaceElevated,
+        onSurfaceVariant = palette.textSecondary,
+        surfaceContainerLowest = palette.background,
+        surfaceContainerLow = palette.surface,
+        surfaceContainer = palette.surfaceElevated,
+        surfaceContainerHigh = palette.surfaceInteractive,
+        surfaceContainerHighest = palette.surfaceInteractive,
+        outline = palette.borderStrong,
+        outlineVariant = palette.borderSubtle,
+        error = palette.error,
+        onError = onError,
+        errorContainer = errorContainer,
+        onErrorContainer = onErrorContainer,
+        scrim = Color(0xCC000000),
+    )
+}
+
+/**
  * Shared Warp-inspired Compose theme for all BeTermux overlays, tools, and activities.
  * Derives surfaces and text hierarchy from the active curated palette
  * ([CuratedThemes]) and binds [BeTermuxTheme.getAccentColor] as primary accent.
@@ -104,32 +199,7 @@ fun BeTermuxComposeTheme(
     val resolvedKey = themeKey ?: BeTermuxColorTheme.getCurrentTheme(context)
     val palette = CuratedThemes.resolve(resolvedKey)
     val accent = Color(accentOverride ?: BeTermuxTheme.getAccentColor(context))
-    val onAccent = if (accent.luminance() > 0.45f) Color(0xFF121210) else palette.textPrimary
-    val onContainer = if (accent.luminance() > 0.45f) Color(0xFF1A1917) else palette.textPrimary
-
-    val colorScheme = darkColorScheme(
-        primary = accent,
-        onPrimary = onAccent,
-        primaryContainer = accent.copy(alpha = 0.18f),
-        onPrimaryContainer = onContainer,
-        secondary = palette.info,
-        onSecondary = Color(0xFF121210),
-        tertiary = palette.success,
-        background = palette.background,
-        onBackground = palette.textPrimary,
-        surface = palette.surface,
-        onSurface = palette.textPrimary,
-        surfaceVariant = palette.surfaceElevated,
-        onSurfaceVariant = palette.textSecondary,
-        surfaceContainerLowest = palette.background,
-        surfaceContainerLow = palette.surface,
-        surfaceContainer = palette.surfaceElevated,
-        surfaceContainerHigh = palette.surfaceInteractive,
-        outline = palette.borderStrong,
-        outlineVariant = palette.borderSubtle,
-        error = palette.error,
-        onError = Color(0xFF121210),
-    )
+    val colorScheme = buildWarpColorScheme(palette, accent)
 
     val zoomPercent = BeTermuxSettings.getUiZoomPercent(context)
     val zoomedDensity = UiZoomMath.computeZoomedDensity(LocalDensity.current, zoomPercent)

@@ -3484,6 +3484,7 @@ internal fun extractTarStreamSafe(
             compressed -> GzipCompressorInputStream(inputStream)
             else -> inputStream
         }
+        var hadUnsafeEntry = false
         TarArchiveInputStream(tarStream).use { tarIn ->
             var entry: TarArchiveEntry? = tarIn.getNextTarEntry()
             var processed = 0
@@ -3491,17 +3492,20 @@ internal fun extractTarStreamSafe(
                 val entryName = entry.name
                 val normalizedName = entryName.replace('\\', '/')
                 if (entryName.contains('\u0000') || normalizedName.startsWith("/")) {
+                    hadUnsafeEntry = true
                     entry = tarIn.getNextTarEntry()
                     continue
                 }
                 val destFile = File(destDir, normalizedName)
                 if (!isPathInside(destDirCanon, destFile)) {
-                    // Entry escapes destination directory — skip (tar slip)
+                    // Entry escapes destination directory — reject (tar slip)
+                    hadUnsafeEntry = true
                     entry = tarIn.getNextTarEntry()
                     continue
                 }
                 val parentDir = destFile.parentFile ?: destDir
                 if (!isPathInside(destDirCanon, parentDir)) {
+                    hadUnsafeEntry = true
                     entry = tarIn.getNextTarEntry()
                     continue
                 }
@@ -3522,6 +3526,7 @@ internal fun extractTarStreamSafe(
                         ) {
                             createSymlinkSafe(parentDir, destFile, normalizedLink)
                         } else {
+                            hadUnsafeEntry = true
                             entry = tarIn.getNextTarEntry()
                             continue
                         }
@@ -3541,6 +3546,7 @@ internal fun extractTarStreamSafe(
                         ) {
                             createHardLinkSafe(parentDir, destFile, targetFile)
                         } else {
+                            hadUnsafeEntry = true
                             entry = tarIn.getNextTarEntry()
                             continue
                         }
@@ -3553,6 +3559,7 @@ internal fun extractTarStreamSafe(
                         }
                         parentDir.mkdirs()
                         if (!isPathInside(destDirCanon, parentDir) || !isPathInside(destDirCanon, destFile)) {
+                            hadUnsafeEntry = true
                             entry = tarIn.getNextTarEntry()
                             continue
                         }
@@ -3573,7 +3580,7 @@ internal fun extractTarStreamSafe(
                 entry = tarIn.getNextTarEntry()
             }
         }
-        true
+        !hadUnsafeEntry
     } catch (e: Exception) {
         false
     }

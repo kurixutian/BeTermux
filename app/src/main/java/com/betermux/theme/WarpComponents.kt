@@ -11,9 +11,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -26,12 +28,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.window.PopupProperties
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,6 +63,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 val LocalWarpPalette = staticCompositionLocalOf { CuratedThemes.WarmDark }
+
+/** Canonical corner radius scale for BeTermux Compose surfaces. */
+object WarpRadius {
+    val sm: Dp = 8.dp
+    val md: Dp = 10.dp
+    val lg: Dp = 14.dp
+    val xl: Dp = 18.dp
+    val pill: Dp = 24.dp
+}
 
 /**
  * Root canvas background for BeTermux screens: solid warm charcoal (or active
@@ -108,7 +125,7 @@ fun WarpBackground(
  * Flat structural surface modifier with crisp 1dp border and zero drop shadows.
  */
 fun Modifier.warpSurface(
-    shape: Shape = RoundedCornerShape(10.dp),
+    shape: Shape = RoundedCornerShape(WarpRadius.md),
     color: Color? = null,
     borderColor: Color? = null,
     borderWidth: Dp = 1.dp,
@@ -197,7 +214,7 @@ fun WarpTopBar(
 @Composable
 fun WarpCard(
     modifier: Modifier = Modifier,
-    shape: Shape = RoundedCornerShape(10.dp),
+    shape: Shape = RoundedCornerShape(WarpRadius.md),
     selected: Boolean = false,
     onClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
@@ -227,7 +244,7 @@ fun WarpBottomSheet(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val palette = LocalWarpPalette.current
-    val shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+    val shape = RoundedCornerShape(topStart = WarpRadius.xl, topEnd = WarpRadius.xl)
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -268,8 +285,8 @@ fun WarpSegmentedBar(
     modifier: Modifier = Modifier,
 ) {
     val palette = LocalWarpPalette.current
-    val outerShape = RoundedCornerShape(10.dp)
-    val itemShape = RoundedCornerShape(8.dp)
+    val outerShape = RoundedCornerShape(WarpRadius.md)
+    val itemShape = RoundedCornerShape(WarpRadius.sm)
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -332,7 +349,7 @@ fun WarpChip(
 ) {
     val palette = LocalWarpPalette.current
     val activeColor = accent ?: MaterialTheme.colorScheme.primary
-    val shape = RoundedCornerShape(8.dp)
+    val shape = RoundedCornerShape(WarpRadius.sm)
     val bg = if (selected) activeColor.copy(alpha = 0.16f) else palette.surfaceElevated
     val stroke = if (selected) activeColor.copy(alpha = 0.7f) else palette.borderSubtle
     val labelColor = if (selected) activeColor else palette.textPrimary
@@ -362,4 +379,109 @@ fun WarpChip(
             overflow = TextOverflow.Ellipsis,
         )
     }
+}
+
+/**
+ * Standard BeTermux screen scaffold combining [WarpBackground], [WarpTopBar], and
+ * safe navigation-bar / cutout inset handling so callers consume dynamic [PaddingValues]
+ * instead of hardcoding `top = 84/88.dp`.
+ */
+@Composable
+fun WarpScaffold(
+    title: String,
+    modifier: Modifier = Modifier,
+    onBack: (() -> Unit)? = null,
+    subtitle: String? = null,
+    actions: @Composable RowScope.() -> Unit = {},
+    snackbarHost: @Composable () -> Unit = {},
+    floatingActionButton: @Composable () -> Unit = {},
+    content: @Composable (PaddingValues) -> Unit,
+) {
+    val palette = LocalWarpPalette.current
+    WarpBackground(modifier = modifier) {
+        Scaffold(
+            modifier = Modifier
+                .fillMaxSize()
+                .displayCutoutPadding()
+                .navigationBarsPadding(),
+            containerColor = Color.Transparent,
+            contentColor = palette.textPrimary,
+            topBar = {
+                WarpTopBar(
+                    title = title,
+                    onBack = onBack,
+                    subtitle = subtitle,
+                    actions = actions,
+                )
+            },
+            snackbarHost = snackbarHost,
+            floatingActionButton = floatingActionButton,
+            content = content,
+        )
+    }
+}
+
+/**
+ * Theme-aligned Material 3 Switch using matte [WarpPalette] unchecked surfaces and
+ * WCAG-safe thumb contrast on the active accent track.
+ */
+@Composable
+fun WarpSwitch(
+    checked: Boolean,
+    onCheckedChange: ((Boolean) -> Unit)?,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val palette = LocalWarpPalette.current
+    val accent = MaterialTheme.colorScheme.primary
+    val onAccent = MaterialTheme.colorScheme.onPrimary
+    Switch(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        modifier = modifier,
+        enabled = enabled,
+        colors = SwitchDefaults.colors(
+            checkedThumbColor = onAccent,
+            checkedTrackColor = accent,
+            checkedBorderColor = accent,
+            uncheckedThumbColor = palette.textSecondary,
+            uncheckedTrackColor = palette.surfaceInteractive,
+            uncheckedBorderColor = palette.borderStrong,
+            disabledCheckedThumbColor = palette.textMuted,
+            disabledCheckedTrackColor = accent.copy(alpha = 0.35f),
+            disabledCheckedBorderColor = palette.borderSubtle,
+            disabledUncheckedThumbColor = palette.textMuted.copy(alpha = 0.6f),
+            disabledUncheckedTrackColor = palette.surface,
+            disabledUncheckedBorderColor = palette.borderSubtle,
+        ),
+    )
+}
+
+/**
+ * Single-surface Warp pop-out menu applying surface, shape, and 1dp border directly on
+ * Material 3's [DropdownMenu] container (avoids double-layered inner cards).
+ */
+@Composable
+fun WarpDropdownMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    modifier: Modifier = Modifier,
+    offset: DpOffset = DpOffset(0.dp, 4.dp),
+    properties: PopupProperties = PopupProperties(focusable = true),
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val palette = LocalWarpPalette.current
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismissRequest,
+        modifier = modifier,
+        offset = offset,
+        properties = properties,
+        shape = RoundedCornerShape(WarpRadius.md),
+        containerColor = palette.surfaceElevated,
+        tonalElevation = 0.dp,
+        shadowElevation = 4.dp,
+        border = BorderStroke(1.dp, palette.borderStrong),
+        content = content,
+    )
 }
