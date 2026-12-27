@@ -4,14 +4,18 @@ import android.os.Environment
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import com.betermux.compose.BeTermuxComposeTheme
@@ -226,44 +230,77 @@ class FileTreeRepositoryAndDrawerTest {
         }
         composeRule.onNodeWithText("Main.kt").assertIsDisplayed()
 
+        fun scrollActionIntoView(label: String) {
+            composeRule.onNodeWithTag("file_action_sheet_list")
+                .performScrollToNode(hasText(label))
+        }
+
         // Menu on editable .kt file shows all shared options
         composeRule.onNodeWithTag("file_tree_menu_${ktFile.absolutePath}").performClick()
         composeRule.onNodeWithText("Edit / View").assertIsDisplayed()
         composeRule.onNodeWithText("Open Externally").assertIsDisplayed()
-        composeRule.onNodeWithText("Share").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Rename").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Properties").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("cd to this file path").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Copy").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Move").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Copy to Downloads").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Move to Downloads").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("Copy Path").performScrollTo().performClick()
+        scrollActionIntoView("Share")
+        composeRule.onNodeWithText("Share").assertIsDisplayed()
+        scrollActionIntoView("Rename")
+        composeRule.onNodeWithText("Rename").assertIsDisplayed()
+        scrollActionIntoView("Properties")
+        composeRule.onNodeWithText("Properties").assertIsDisplayed()
+        scrollActionIntoView("cd to this file path")
+        composeRule.onNodeWithText("cd to this file path").assertIsDisplayed()
+        scrollActionIntoView("Copy")
+        composeRule.onNodeWithText("Copy").assertIsDisplayed()
+        scrollActionIntoView("Move")
+        composeRule.onNodeWithText("Move").assertIsDisplayed()
+        scrollActionIntoView("Copy to Downloads")
+        composeRule.onNodeWithText("Copy to Downloads").assertIsDisplayed()
+        scrollActionIntoView("Move to Downloads")
+        composeRule.onNodeWithText("Move to Downloads").assertIsDisplayed()
+        scrollActionIntoView("Copy Path")
+        composeRule.onNodeWithText("Copy Path").performSemanticsAction(SemanticsActions.OnClick)
         assertEquals(listOf(ktFile.absolutePath), copiedPaths)
 
         // Open Terminal Here on ktFile passes its parent directory (srcDir)
         composeRule.onNodeWithTag("file_tree_menu_${ktFile.absolutePath}").performClick()
-        composeRule.onNodeWithText("Open Terminal Here").performScrollTo().performClick()
+        scrollActionIntoView("Open Terminal Here")
+        composeRule.onNodeWithText("Open Terminal Here").performSemanticsAction(SemanticsActions.OnClick)
         assertEquals(listOf(srcDir.absolutePath), terminalDirs)
 
         // cd to this folder on srcDir passes srcDir
         composeRule.onNodeWithTag("file_tree_menu_${srcDir.absolutePath}").performClick()
-        composeRule.onNodeWithText("New File Here").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("New Folder Here").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("cd to this folder").performScrollTo().performClick()
+        scrollActionIntoView("New File Here")
+        composeRule.onNodeWithText("New File Here").assertIsDisplayed()
+        scrollActionIntoView("New Folder Here")
+        composeRule.onNodeWithText("New Folder Here").assertIsDisplayed()
+        scrollActionIntoView("cd to this folder")
+        composeRule.onNodeWithText("cd to this folder").performSemanticsAction(SemanticsActions.OnClick)
         assertEquals(listOf(srcDir.absolutePath, srcDir.absolutePath), terminalDirs)
 
         // Copy ktFile and Paste Here into tempRoot via pngFile
         composeRule.onNodeWithTag("file_tree_menu_${ktFile.absolutePath}").performClick()
-        composeRule.onNodeWithText("Copy").performScrollTo().performClick()
+        scrollActionIntoView("Copy")
+        composeRule.onNodeWithText("Copy").performSemanticsAction(SemanticsActions.OnClick)
         composeRule.onNodeWithTag("file_tree_menu_${pngFile.absolutePath}").performClick()
-        composeRule.onNodeWithText("Paste Here").performScrollTo().performClick()
+        scrollActionIntoView("Paste Here")
+        composeRule.onNodeWithText("Paste Here").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitUntil(3_000) { File(tempRoot, "Main.kt").exists() }
 
-        // Rename stale.txt -> renamed.txt
+        // Rename stale.txt -> renamed.txt (pause autoAdvance after dialog mounts to avoid cursor-blink idle hang)
         composeRule.onNodeWithTag("file_tree_menu_${tempFile.absolutePath}").performClick()
-        composeRule.onNodeWithText("Rename").performScrollTo().performClick()
-        composeRule.onNodeWithTag("rename_entry_name_input").performTextReplacement("renamed.txt")
-        composeRule.onNodeWithTag("rename_entry_confirm").performClick()
+        scrollActionIntoView("Rename")
+        composeRule.onNodeWithText("Rename").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.mainClock.autoAdvance = false
+        try {
+            composeRule.waitUntil(3_000) {
+                composeRule.mainClock.advanceTimeByFrame()
+                composeRule.onAllNodesWithTag("rename_entry_name_input").fetchSemanticsNodes().isNotEmpty()
+            }
+            composeRule.onNodeWithTag("rename_entry_name_input")
+                .performSemanticsAction(SemanticsActions.SetText) { it(AnnotatedString("renamed.txt")) }
+            composeRule.onNodeWithTag("rename_entry_confirm").performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.mainClock.advanceTimeByFrame()
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+        }
         composeRule.waitUntil(3_000) {
             composeRule.onAllNodesWithText("renamed.txt").fetchSemanticsNodes().isNotEmpty()
         }
@@ -273,9 +310,11 @@ class FileTreeRepositoryAndDrawerTest {
         // Menu on view-only .png file shows "View" (not "Edit / View") and "Set as Wallpaper"
         composeRule.onNodeWithTag("file_tree_menu_${pngFile.absolutePath}").performClick()
         composeRule.onNodeWithText("View").assertIsDisplayed()
-        composeRule.onNodeWithText("Set as Wallpaper").performScrollTo().assertIsDisplayed()
+        scrollActionIntoView("Set as Wallpaper")
+        composeRule.onNodeWithText("Set as Wallpaper").assertIsDisplayed()
         assertTrue(composeRule.onAllNodesWithText("Edit / View").fetchSemanticsNodes().isEmpty())
-        composeRule.onNodeWithText("View").performScrollTo().performClick()
+        scrollActionIntoView("View")
+        composeRule.onNodeWithText("View").performSemanticsAction(SemanticsActions.OnClick)
         assertEquals(listOf(pngFile.absolutePath), openedFiles)
 
         // Delete file externally then tap Reload -> renamed.txt disappears

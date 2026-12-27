@@ -145,6 +145,7 @@ internal fun TerminalToolbar(
     onTipsAndShortcuts: () -> Unit,
     onSettings: () -> Unit,
     onOpenAntigravityQuota: () -> Unit = {},
+    onOpenCommandPalette: () -> Unit = {},
 ) {
     val palette = LocalWarpPalette.current
     val quotaState by AntigravityQuotaManager.state.collectAsState()
@@ -269,6 +270,7 @@ internal fun TerminalToolbar(
                 offset = menuOffset,
             ) {
                 val moreItems = buildList {
+                    add("Command Palette" to onOpenCommandPalette)
                     if (quotaState.isCliInstalled) {
                         val agyDisplay = resolveAgyQuotaDisplay(quotaState, palette)
                         add(agyDisplay.menuLabel to onOpenAntigravityQuota)

@@ -39,6 +39,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -92,6 +93,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.betermux.compose.MenuItemDivider
 import com.betermux.compose.outlinedMenuCard
+import com.betermux.features.GitStatusManager
+import com.betermux.features.GitStatusSummary
 import com.betermux.theme.LocalWarpPalette
 import com.betermux.theme.rememberReduceMotion
 import com.termux.shared.termux.TermuxConstants
@@ -187,6 +190,13 @@ fun CollapsibleTabDrawer(
     }
 
     val activeWorkspace = workspaces.firstOrNull { it.isActive }
+    val activeRoot = activeWorkspace?.rootPath.orEmpty()
+    var gitStatus by remember(activeRoot) { mutableStateOf<GitStatusSummary?>(null) }
+    LaunchedEffect(activeRoot, visible) {
+        if (visible && activeRoot.isNotBlank()) {
+            gitStatus = GitStatusManager.getStatus(activeRoot)
+        }
+    }
     val scopedSessions = remember(workspaces, sessions, allWorkspaceSessions) {
         if (activeWorkspace != null && allWorkspaceSessions.containsKey(activeWorkspace.id)) {
             allWorkspaceSessions[activeWorkspace.id].orEmpty()
@@ -245,22 +255,32 @@ fun CollapsibleTabDrawer(
                     )
                     .testTag("collapsible_tab_drawer")
             ) {
-                // Header: Title + New Session + Collapse
+                // Header: Title (+ Git status pill) + New Session + Collapse
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = activeWorkspace?.name ?: "Workspace",
-                        color = palette.textPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Text(
+                            text = activeWorkspace?.name ?: "Workspace",
+                            color = palette.textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        gitStatus?.let { status ->
+                            GitStatusPill(
+                                status = status,
+                                modifier = Modifier.testTag("drawer_git_status_pill")
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = { onNewSession(); onDismiss() },
                         modifier = Modifier
@@ -653,6 +673,77 @@ fun CollapsibleTabDrawer(
                 onRemoveWorkspace(removeTarget.id, terminateSessions)
             }
         )
+    }
+}
+
+@Composable
+internal fun GitStatusPill(
+    status: GitStatusSummary,
+    modifier: Modifier = Modifier,
+    onClick: (() -> Unit)? = null
+) {
+    val palette = LocalWarpPalette.current
+    val shape = RoundedCornerShape(6.dp)
+    val branchLabel = if (status.isDetachedHead) "@${status.branch}" else status.branch
+    val statusColor = if (status.isClean) palette.success else palette.warning
+    val borderColor = if (status.isClean) palette.borderSubtle else palette.warning.copy(alpha = 0.45f)
+    val unstagedAndUntracked = status.modifiedCount + status.untrackedCount
+    val dirtyBadge = buildString {
+        if (status.stagedCount > 0) append("+${status.stagedCount}")
+        if (unstagedAndUntracked > 0) {
+            if (isNotEmpty()) append(" ")
+            append("•$unstagedAndUntracked")
+        }
+    }
+    val summaryDescription = if (status.isClean) {
+        "Git branch $branchLabel, clean"
+    } else {
+        "Git branch $branchLabel, ${status.totalDirtyCount} changes"
+    }
+
+    Row(
+        modifier = modifier
+            .clip(shape)
+            .background(palette.surfaceElevated, shape)
+            .border(1.dp, borderColor, shape)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 7.dp, vertical = 3.dp)
+            .semantics { contentDescription = summaryDescription },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Icon(
+            imageVector = Icons.Default.AccountTree,
+            contentDescription = null,
+            tint = statusColor,
+            modifier = Modifier.size(12.dp)
+        )
+        Text(
+            text = branchLabel,
+            color = palette.textPrimary,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
+        if (status.isClean) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(palette.success)
+            )
+        } else {
+            Text(
+                text = dirtyBadge,
+                color = palette.warning,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
     }
 }
 

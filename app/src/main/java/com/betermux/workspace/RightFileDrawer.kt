@@ -104,6 +104,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.betermux.compose.MenuItemDivider
 import com.betermux.compose.outlinedMenuCard
+import com.betermux.features.GitStatusManager
+import com.betermux.features.GitStatusSummary
 import com.betermux.theme.LocalWarpPalette
 import com.betermux.theme.rememberReduceMotion
 import com.termux.app.activities.ArchiveExtractDialog
@@ -155,7 +157,8 @@ fun RightFileDrawer(
     onSetupStorageHint: (() -> Unit)? = null,
     onShowMessage: ((String) -> Unit)? = null,
     initialShowHidden: Boolean = false,
-    onOpenNewTerminalHere: ((String) -> Unit)? = null
+    onOpenNewTerminalHere: ((String) -> Unit)? = null,
+    onOpenGitDiff: ((String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val palette = LocalWarpPalette.current
@@ -168,6 +171,7 @@ fun RightFileDrawer(
     var rootNodes by remember(rootPath) { mutableStateOf<List<FileTreeNode>>(emptyList()) }
     var rootLoading by remember(rootPath) { mutableStateOf(false) }
     var rootError by remember(rootPath) { mutableStateOf<FileTreeError?>(null) }
+    var gitStatus by remember(rootPath) { mutableStateOf<GitStatusSummary?>(null) }
     var pendingCreate by remember { mutableStateOf<PendingCreateTarget?>(null) }
     var pendingDelete by remember { mutableStateOf<FileTreeNode?>(null) }
     var pendingRename by remember { mutableStateOf<FileTreeNode?>(null) }
@@ -266,6 +270,14 @@ fun RightFileDrawer(
     LaunchedEffect(rootPath, showHidden, reloadNonce) {
         val expandedSnapshot = collectExpandedPaths(rootNodes)
         loadRootPreservingExpanded(expandedSnapshot)
+    }
+
+    LaunchedEffect(rootPath, reloadNonce) {
+        gitStatus = if (rootPath.isBlank()) {
+            null
+        } else {
+            GitStatusManager.getStatus(rootPath, forceRefresh = reloadNonce > 0)
+        }
     }
 
     // Clean up any stale trash leftovers from prior drawer sessions not held by pendingUndo.
@@ -429,6 +441,16 @@ fun RightFileDrawer(
                 .border(BorderStroke(1.dp, palette.borderSubtle), shape)
                 .padding(horizontal = 8.dp, vertical = 5.dp)
         )
+
+        gitStatus?.let { status ->
+            GitStatusPill(
+                status = status,
+                onClick = onOpenGitDiff?.let { handler -> { handler(rootPath) } },
+                modifier = Modifier
+                    .padding(start = 12.dp, end = 12.dp, top = 6.dp)
+                    .testTag("right_drawer_git_status_pill")
+            )
+        }
 
         // Toolbar: Show Hidden, + File, + Folder, Full Manager (48dp min touch targets)
         Row(

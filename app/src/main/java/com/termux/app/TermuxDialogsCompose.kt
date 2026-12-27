@@ -2,6 +2,7 @@ package com.termux.app
 
 import android.app.Activity
 import android.app.Dialog
+import android.content.Context
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,12 +46,48 @@ import com.betermux.compose.ComposeDialogHost
 import com.betermux.compose.MenuItemDivider
 import com.betermux.features.AntigravityQuotaDialog
 import com.betermux.theme.LocalWarpPalette
+import com.betermux.theme.WarpSegmentedBar
+import com.betermux.theme.WarpSegmentedItem
 
 /** Java-callable Compose dialog helpers for [TermuxActivity] and terminal clients. */
 object TermuxDialogsCompose {
 
+    const val QUICK_COMMANDS_PREFS = "betermux_drawer_buttons"
+    const val PREF_KEY_BTN_COUNT = "btn_count"
+    const val PREF_KEY_RUN_IN_NEW_SESSION = "run_in_new_session"
+    const val MAX_QUICK_COMMANDS = 10
+    const val DEFAULT_QUICK_COMMAND_COUNT = 5
+
+    @JvmField
+    val DEFAULT_QUICK_COMMAND_NAMES: Array<String> = arrayOf(
+        "Git Status",
+        "Dev Server",
+        "Build Debug",
+        "Gemini",
+        "Claude",
+    )
+
+    @JvmField
+    val DEFAULT_QUICK_COMMAND_CMDS: Array<String> = arrayOf(
+        "git status",
+        "npm run dev",
+        "./gradlew assembleDebug",
+        "gemini",
+        "claude",
+    )
+
+    @JvmStatic
+    fun quickCommandNameKey(indexZeroBased: Int): String = "btn_${indexZeroBased + 1}_name"
+
+    @JvmStatic
+    fun quickCommandCmdKey(indexZeroBased: Int): String = "btn_${indexZeroBased + 1}_cmd"
+
     fun interface IndexCallback {
         fun onSelect(index: Int)
+    }
+
+    fun interface BooleanCallback {
+        fun onChange(value: Boolean)
     }
 
     fun interface EditCommandCallback {
@@ -129,8 +166,37 @@ object TermuxDialogsCompose {
         onAdd: Runnable,
         onRemoveLast: Runnable,
     ) {
+        val prefs = activity.getSharedPreferences(QUICK_COMMANDS_PREFS, Context.MODE_PRIVATE)
+        showQuickCommandsDialog(
+            activity = activity,
+            items = items,
+            canAdd = canAdd,
+            runInNewSession = prefs.getBoolean(PREF_KEY_RUN_IN_NEW_SESSION, false),
+            onToggleRunInNewSession = { newSession ->
+                prefs.edit().putBoolean(PREF_KEY_RUN_IN_NEW_SESSION, newSession).apply()
+            },
+            onRun = onRun,
+            onEdit = onEdit,
+            onAdd = onAdd,
+            onRemoveLast = onRemoveLast,
+        )
+    }
+
+    @JvmStatic
+    fun showQuickCommandsDialog(
+        activity: Activity,
+        items: Array<String>,
+        canAdd: Boolean,
+        runInNewSession: Boolean,
+        onToggleRunInNewSession: BooleanCallback?,
+        onRun: IndexCallback,
+        onEdit: IndexCallback,
+        onAdd: Runnable,
+        onRemoveLast: Runnable,
+    ) {
         val list = items.toList()
         ComposeDialogHost.show(activity) { dialog ->
+            var currentRunInNew by remember { mutableStateOf(runInNewSession) }
             QuickCommandsDialogContent(
                 items = list,
                 canAdd = canAdd,
@@ -151,6 +217,41 @@ object TermuxDialogsCompose {
                     onRemoveLast.run()
                 },
                 onClose = dialog::dismiss,
+                runInNewSession = currentRunInNew,
+                onToggleRunInNewSession = onToggleRunInNewSession?.let { cb ->
+                    { next ->
+                        currentRunInNew = next
+                        cb.onChange(next)
+                    }
+                },
+            )
+        }
+    }
+
+    /**
+     * Shows the Add Quick Command dialog without pre-allocating a slot. [onSave] is invoked
+     * only when the user confirms a non-blank label or command, so cancelling leaves no empty slot.
+     */
+    @JvmStatic
+    fun showAddDrawerButtonDialog(
+        activity: Activity,
+        indexOneBased: Int,
+        onSave: EditCommandCallback,
+    ) {
+        ComposeDialogHost.show(activity) { dialog ->
+            EditDrawerButtonDialogContent(
+                indexOneBased = indexOneBased,
+                initialName = "",
+                initialCmd = "",
+                onSave = { name, cmd ->
+                    if (name.isNotBlank() || cmd.isNotBlank()) {
+                        dialog.dismiss()
+                        onSave.onSave(name, cmd)
+                    }
+                },
+                onReset = {},
+                onCancel = dialog::dismiss,
+                isAddMode = true,
             )
         }
     }
@@ -345,6 +446,8 @@ internal fun QuickCommandsDialogContent(
     onAdd: () -> Unit,
     onRemoveLast: () -> Unit,
     onClose: () -> Unit,
+    runInNewSession: Boolean = false,
+    onToggleRunInNewSession: ((Boolean) -> Unit)? = null,
 ) {
     val palette = LocalWarpPalette.current
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -352,8 +455,19 @@ internal fun QuickCommandsDialogContent(
             text = "Quick Commands",
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 20.dp, top = 20.dp, end = 20.dp, bottom = 16.dp),
+                .padding(start = 20.dp, top = 20.dp, end = 20.dp, bottom = 12.dp),
         )
+        if (onToggleRunInNewSession != null) {
+            WarpSegmentedBar(
+                items = listOf(
+                    WarpSegmentedItem("Current session"),
+                    WarpSegmentedItem("New session"),
+                ),
+                selectedIndex = if (runInNewSession) 1 else 0,
+                onSelect = { idx -> onToggleRunInNewSession(idx == 1) },
+                modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 12.dp),
+            )
+        }
         if (items.isEmpty()) {
             Text(
                 text = "No quick commands yet. Tap + Add to create one.",
@@ -403,9 +517,11 @@ internal fun EditDrawerButtonDialogContent(
     onSave: (String, String) -> Unit,
     onReset: () -> Unit,
     onCancel: () -> Unit,
+    isAddMode: Boolean = false,
 ) {
     var name by remember(indexOneBased, initialName) { mutableStateOf(initialName) }
     var cmd by remember(indexOneBased, initialCmd) { mutableStateOf(initialCmd) }
+    val canSave = !isAddMode || name.isNotBlank() || cmd.isNotBlank()
 
     Column(
         modifier = Modifier
@@ -413,7 +529,7 @@ internal fun EditDrawerButtonDialogContent(
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        DialogTitle(text = "Edit Shortcut $indexOneBased")
+        DialogTitle(text = if (isAddMode) "Add Shortcut $indexOneBased" else "Edit Shortcut $indexOneBased")
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -439,13 +555,18 @@ internal fun EditDrawerButtonDialogContent(
             )
         }
         DialogButtonBar {
-            TextButton(onClick = onReset) {
-                Text("Reset")
+            if (!isAddMode) {
+                TextButton(onClick = onReset) {
+                    Text("Reset")
+                }
             }
             TextButton(onClick = onCancel) {
                 Text("Cancel")
             }
-            Button(onClick = { onSave(name.trim(), cmd.trim()) }) {
+            Button(
+                onClick = { onSave(name.trim(), cmd.trim()) },
+                enabled = canSave,
+            ) {
                 Text("Save")
             }
         }

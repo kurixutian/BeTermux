@@ -345,13 +345,30 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         Logger.logDebug(LOG_TAG, "Acquiring WakeLocks");
 
         PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-        mWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, TermuxConstants.TERMUX_APP_NAME.toLowerCase() + ":service-wakelock");
-        mWakeLock.acquire();
+        if (pm != null) {
+            mWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, TermuxConstants.TERMUX_APP_NAME.toLowerCase() + ":service-wakelock");
+            try {
+                if (!mWakeLock.isHeld()) mWakeLock.acquire();
+            } catch (Exception e) {
+                Logger.logError(LOG_TAG, "Failed to acquire PowerManager WakeLock: " + e.getMessage());
+                mWakeLock = null;
+            }
+        }
 
         // http://tools.android.com/tech-docs/lint-in-studio-2-3#TOC-WifiManager-Leak
         WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
-        mWifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, TermuxConstants.TERMUX_APP_NAME.toLowerCase());
-        mWifiLock.acquire();
+        if (wm != null) {
+            int wifiMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+            mWifiLock = wm.createWifiLock(wifiMode, TermuxConstants.TERMUX_APP_NAME.toLowerCase());
+            try {
+                if (!mWifiLock.isHeld()) mWifiLock.acquire();
+            } catch (Exception e) {
+                Logger.logError(LOG_TAG, "Failed to acquire WifiLock: " + e.getMessage());
+                mWifiLock = null;
+            }
+        }
 
         // NOTE: the battery-optimization exemption is requested from TermuxActivity (a proper
         // Activity context, one-time) rather than here — a service-context request needs
@@ -374,12 +391,20 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         Logger.logDebug(LOG_TAG, "Releasing WakeLocks");
 
         if (mWakeLock != null) {
-            mWakeLock.release();
+            try {
+                if (mWakeLock.isHeld()) mWakeLock.release();
+            } catch (Exception e) {
+                Logger.logError(LOG_TAG, "Failed to release PowerManager WakeLock: " + e.getMessage());
+            }
             mWakeLock = null;
         }
 
         if (mWifiLock != null) {
-            mWifiLock.release();
+            try {
+                if (mWifiLock.isHeld()) mWifiLock.release();
+            } catch (Exception e) {
+                Logger.logError(LOG_TAG, "Failed to release WifiLock: " + e.getMessage());
+            }
             mWifiLock = null;
         }
 
@@ -772,7 +797,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         if (executionCommand.isPluginExecutionCommand)
             mShellManager.mPendingPluginExecutionCommands.remove(executionCommand);
 
-        // Notify {@link TermuxSessionsListViewController} that sessions list has been updated if
+        // Notify session list listeners that sessions list has been updated if
         // activity in is foreground
         if (mTermuxTerminalSessionActivityClient != null)
             mTermuxTerminalSessionActivityClient.termuxSessionListNotifyUpdated();
@@ -818,7 +843,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             SessionStatePersister.save(this, new ArrayList<>(mShellManager.mTermuxSessions));
             updateWakeLockForKeepAlive();
 
-            // Notify {@link TermuxSessionsListViewController} that sessions list has been updated if
+            // Notify session list listeners that sessions list has been updated if
             // activity in is foreground
             if (mTermuxTerminalSessionActivityClient != null)
                 mTermuxTerminalSessionActivityClient.termuxSessionListNotifyUpdated();
@@ -952,8 +977,11 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         Resources res = getResources();
 
         // Set pending intent to be launched when notification is clicked
+        int pendingIntentFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+            ? PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            : PendingIntent.FLAG_UPDATE_CURRENT;
         Intent notificationIntent = TermuxActivity.newInstance(this);
-        PendingIntent contentIntent = PendingIntent.getActivity(this, 0, notificationIntent, 0);
+        PendingIntent contentIntent = PendingIntent.getActivity(this, 0, notificationIntent, pendingIntentFlags);
 
 
         // Set notification text
@@ -996,7 +1024,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
 
         // Set Exit button action
         Intent exitIntent = new Intent(this, TermuxService.class).setAction(TERMUX_SERVICE.ACTION_STOP_SERVICE);
-        builder.addAction(android.R.drawable.ic_delete, res.getString(R.string.notification_action_exit), PendingIntent.getService(this, 0, exitIntent, 0));
+        builder.addAction(android.R.drawable.ic_delete, res.getString(R.string.notification_action_exit), PendingIntent.getService(this, 0, exitIntent, pendingIntentFlags));
 
 
         // Set Wakelock button actions
@@ -1004,7 +1032,7 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
         Intent toggleWakeLockIntent = new Intent(this, TermuxService.class).setAction(newWakeAction);
         String actionTitle = res.getString(wakeLockHeld ? R.string.notification_action_wake_unlock : R.string.notification_action_wake_lock);
         int actionIcon = wakeLockHeld ? android.R.drawable.ic_lock_idle_lock : android.R.drawable.ic_lock_lock;
-        builder.addAction(actionIcon, actionTitle, PendingIntent.getService(this, 0, toggleWakeLockIntent, 0));
+        builder.addAction(actionIcon, actionTitle, PendingIntent.getService(this, 0, toggleWakeLockIntent, pendingIntentFlags));
 
 
         return builder.build();
@@ -1023,7 +1051,11 @@ public final class TermuxService extends Service implements AppShell.AppShellCli
             // Exit if we are updating after the user disabled all locks with no sessions or tasks running.
             requestStopService();
         } else {
-            ((NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE)).notify(TermuxConstants.TERMUX_APP_NOTIFICATION_ID, buildNotification());
+            Notification notification = buildNotification();
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (notification != null && manager != null) {
+                manager.notify(TermuxConstants.TERMUX_APP_NOTIFICATION_ID, notification);
+            }
         }
     }
 

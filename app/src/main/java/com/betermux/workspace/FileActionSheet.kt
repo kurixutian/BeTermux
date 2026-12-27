@@ -19,13 +19,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -35,6 +34,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -149,46 +150,49 @@ fun FileActionSheet(
             HorizontalDivider(color = palette.borderSubtle)
 
             // Scrollable action rows
-            Column(
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = maxScrollHeight)
-                    .verticalScroll(rememberScrollState()),
+                    .testTag("file_action_sheet_list"),
             ) {
-                actions.forEach { action ->
-                    if (action.dividerBefore) {
-                        HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-                            color = palette.borderSubtle,
-                        )
-                    }
-                    val contentColor = if (action.isDanger) palette.error else palette.textPrimary
-                    val iconTint = if (action.isDanger) palette.error else palette.textSecondary
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable(role = androidx.compose.ui.semantics.Role.Button) {
-                                onAction(action)
-                            }
-                            .padding(horizontal = 20.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    ) {
-                        Icon(
-                            imageVector = action.icon,
-                            contentDescription = null,
-                            tint = iconTint,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Text(
-                            text = action.label,
-                            fontSize = 14.sp,
-                            fontWeight = if (action.isDanger) FontWeight.Medium else FontWeight.Normal,
-                            color = contentColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
+                items(actions, key = { it.id }) { action ->
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (action.dividerBefore) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                                color = palette.borderSubtle,
+                            )
+                        }
+                        val contentColor = if (action.isDanger) palette.error else palette.textPrimary
+                        val iconTint = if (action.isDanger) palette.error else palette.textSecondary
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("file_action_${action.id}")
+                                .clickable(role = Role.Button) {
+                                    onAction(action)
+                                }
+                                .padding(horizontal = 20.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        ) {
+                            Icon(
+                                imageVector = action.icon,
+                                contentDescription = null,
+                                tint = iconTint,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = action.label,
+                                fontSize = 14.sp,
+                                fontWeight = if (action.isDanger) FontWeight.Medium else FontWeight.Normal,
+                                color = contentColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
             }

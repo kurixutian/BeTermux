@@ -45,7 +45,6 @@ import com.termux.app.activities.HelpActivity;
 import com.termux.app.activities.SettingsActivity;
 import com.termux.shared.termux.crash.TermuxCrashUtils;
 import com.termux.shared.termux.settings.preferences.TermuxAppSharedPreferences;
-import com.termux.app.terminal.TermuxSessionsListViewController;
 import com.termux.app.terminal.io.TerminalToolbarViewPager;
 import com.termux.app.terminal.TermuxTerminalViewClient;
 import com.termux.shared.termux.extrakeys.ExtraKeysView;
@@ -82,6 +81,10 @@ import com.betermux.features.AutoCorrectHandler;
 import com.betermux.features.BeTermuxColorTheme;
 import com.betermux.features.BeTermuxSettings;
 import com.betermux.features.BeTermuxTheme;
+import com.betermux.features.CommandPaletteCategory;
+import com.betermux.features.CommandPaletteHost;
+import com.betermux.features.CommandPaletteItem;
+import com.betermux.features.GitStatusManager;
 import com.betermux.features.SpeechInputManager;
 import com.betermux.theme.BackgroundImageStore;
 import com.betermux.workspace.ProjectWorkspace;
@@ -187,11 +190,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
      * The client for the {@link #mExtraKeysView}.
      */
     TermuxTerminalExtraKeys mTermuxTerminalExtraKeys;
-
-    /**
-     * The termux sessions list controller.
-     */
-    TermuxSessionsListViewController mTermuxSessionListViewController;
 
     /**
      * The {@link TermuxActivity} broadcast receiver for various things like terminal style configuration changes.
@@ -368,11 +366,8 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         }
     };
 
-    // SAF launchers for Export Screen, Make Script, and Image Upload
-    private ActivityResultLauncher<String> mScreenExportSaver;
-    private ActivityResultLauncher<String> mScriptSaver;
+    // SAF launcher for Image Upload
     private ActivityResultLauncher<String> mImageUploadLauncher;
-    private final List<String> mPendingScriptLines = new ArrayList<>();
 
     private static final int CONTEXT_MENU_SELECT_URL_ID = 0;
     private static final int CONTEXT_MENU_SHARE_TRANSCRIPT_ID = 1;
@@ -443,43 +438,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         setTermuxTerminalViewAndClients();
 
         setTerminalToolbarView(savedInstanceState);
-
-        mScreenExportSaver = registerForActivityResult(
-            new ActivityResultContracts.CreateDocument("text/plain"),
-            uri -> {
-                if (uri == null) return;
-                TerminalSession session = getCurrentSession();
-                if (session == null) return;
-                String text = session.getEmulator().getScreen().getTranscriptText();
-                new Thread(() -> {
-                    try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                        if (os != null) os.write(text.getBytes());
-                        runOnUiThread(() -> Toast.makeText(this, "Screen exported", Toast.LENGTH_SHORT).show());
-                    } catch (Exception e) {
-                        runOnUiThread(() -> Toast.makeText(this, "Export failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
-                    }
-                }).start();
-            });
-
-        mScriptSaver = registerForActivityResult(
-            new ActivityResultContracts.CreateDocument("text/x-shellscript"),
-            uri -> {
-                if (uri == null || mPendingScriptLines.isEmpty()) return;
-                List<String> lines = new ArrayList<>(mPendingScriptLines);
-                mPendingScriptLines.clear();
-                new Thread(() -> {
-                    try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-                        if (os == null) return;
-                        os.write("#!/bin/zsh\n".getBytes());
-                        for (String line : lines) {
-                            os.write((line + "\n").getBytes());
-                        }
-                        runOnUiThread(() -> Toast.makeText(this, "Script saved", Toast.LENGTH_SHORT).show());
-                    } catch (Exception e) {
-                        runOnUiThread(() -> Toast.makeText(this, "Save failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
-                    }
-                }).start();
-            });
 
         mImageUploadLauncher = registerForActivityResult(
             new ActivityResultContracts.GetContent(),
@@ -1309,6 +1267,11 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             @Override
             public void onOpenAntigravityQuota() {
                 openAntigravityQuotaDialog();
+            }
+
+            @Override
+            public void onOpenCommandPalette() {
+                showCommandPalette();
             }
 
             @Override
@@ -2839,12 +2802,16 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
     /** Labels of the saved quick command shortcuts, used by Quick Commands & dual-screen deck. */
     public List<String> getDrawerCommandLabels() {
-        SharedPreferences prefs = getSharedPreferences(DRAWER_PREFS, MODE_PRIVATE);
-        int count = prefs.getInt("btn_count", 0);
+        SharedPreferences prefs = getSharedPreferences(TermuxDialogsCompose.QUICK_COMMANDS_PREFS, MODE_PRIVATE);
+        int count = prefs.getInt(TermuxDialogsCompose.PREF_KEY_BTN_COUNT, TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_COUNT);
         List<String> labels = new ArrayList<>();
         for (int i = 0; i < count; i++) {
-            String name = prefs.getString("btn_" + (i + 1) + "_name", "");
-            String cmd  = prefs.getString("btn_" + (i + 1) + "_cmd",  "");
+            String defName = i < TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_NAMES.length
+                ? TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_NAMES[i] : "";
+            String defCmd = i < TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_CMDS.length
+                ? TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_CMDS[i] : "";
+            String name = prefs.getString(TermuxDialogsCompose.quickCommandNameKey(i), defName);
+            String cmd  = prefs.getString(TermuxDialogsCompose.quickCommandCmdKey(i), defCmd);
             if (name.isEmpty() && cmd.isEmpty()) {
                 labels.add("Slot " + (i + 1) + " (tap to set)");
             } else {
@@ -2855,39 +2822,66 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     }
 
     public void clickDrawerCommand(int index) {
-        SharedPreferences prefs = getSharedPreferences(DRAWER_PREFS, MODE_PRIVATE);
-        int count = prefs.getInt("btn_count", DRAWER_BTN_DEFAULT_NAMES.length);
+        SharedPreferences prefs = getSharedPreferences(TermuxDialogsCompose.QUICK_COMMANDS_PREFS, MODE_PRIVATE);
+        int count = prefs.getInt(TermuxDialogsCompose.PREF_KEY_BTN_COUNT, TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_COUNT);
         if (index < 0 || index >= count) return;
-        String defName = index < DRAWER_BTN_DEFAULT_NAMES.length ? DRAWER_BTN_DEFAULT_NAMES[index] : "";
-        String defCmd  = index < DRAWER_BTN_DEFAULT_CMDS.length  ? DRAWER_BTN_DEFAULT_CMDS[index]  : "";
-        String cmd  = prefs.getString("btn_" + (index + 1) + "_cmd",  defCmd);
-        String name = prefs.getString("btn_" + (index + 1) + "_name", defName);
+        String defName = index < TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_NAMES.length
+            ? TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_NAMES[index] : "";
+        String defCmd = index < TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_CMDS.length
+            ? TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_CMDS[index] : "";
+        String cmd  = prefs.getString(TermuxDialogsCompose.quickCommandCmdKey(index), defCmd);
+        String name = prefs.getString(TermuxDialogsCompose.quickCommandNameKey(index), defName);
         if (name.isEmpty() && cmd.isEmpty()) {
             showEditDrawerButtonDialog(index);
             return;
         }
+        boolean runInNewSession = prefs.getBoolean(TermuxDialogsCompose.PREF_KEY_RUN_IN_NEW_SESSION, false);
         String label = name.isEmpty() ? "Command " + (index + 1) : name;
-        if (mTermuxTerminalSessionActivityClient != null) {
-            mTermuxTerminalSessionActivityClient.addNewSession(false, label, () -> {
-                if (isFinishing() || isDestroyed()) return;
-                switchToTerminalTab(getCurrentSession());
-                if (!cmd.isEmpty() && mTerminalView != null) {
-                    final String finalCmd = cmd + "\n";
-                    mTerminalView.post(() -> {
-                        TerminalSession s = getCurrentSession();
-                        if (s != null) {
-                            byte[] finalBytes = finalCmd.getBytes();
-                            s.write(finalBytes, 0, finalBytes.length);
-                        }
-                    });
-                }
-            });
+        if (runInNewSession) {
+            if (mTermuxTerminalSessionActivityClient != null) {
+                mTermuxTerminalSessionActivityClient.addNewSession(false, label, () -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    switchToTerminalTab(getCurrentSession());
+                    if (!cmd.isEmpty() && mTerminalView != null) {
+                        final String finalCmd = cmd + "\n";
+                        mTerminalView.post(() -> {
+                            TerminalSession s = getCurrentSession();
+                            if (s != null) {
+                                byte[] finalBytes = finalCmd.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                                s.write(finalBytes, 0, finalBytes.length);
+                            }
+                        });
+                    }
+                });
+            }
+        } else {
+            TerminalSession s = getCurrentSession();
+            if (s != null && s.isRunning() && !cmd.isEmpty()) {
+                switchToTerminalTab(s);
+                byte[] finalBytes = (cmd + "\n").getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                s.write(finalBytes, 0, finalBytes.length);
+            } else if (mTermuxTerminalSessionActivityClient != null) {
+                mTermuxTerminalSessionActivityClient.addNewSession(false, label, () -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    switchToTerminalTab(getCurrentSession());
+                    if (!cmd.isEmpty() && mTerminalView != null) {
+                        final String finalCmd = cmd + "\n";
+                        mTerminalView.post(() -> {
+                            TerminalSession created = getCurrentSession();
+                            if (created != null) {
+                                byte[] finalBytes = finalCmd.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                                created.write(finalBytes, 0, finalBytes.length);
+                            }
+                        });
+                    }
+                });
+            }
         }
     }
 
     public void longClickDrawerCommand(int index) {
-        SharedPreferences prefs = getSharedPreferences(DRAWER_PREFS, MODE_PRIVATE);
-        int count = prefs.getInt("btn_count", DRAWER_BTN_DEFAULT_NAMES.length);
+        SharedPreferences prefs = getSharedPreferences(TermuxDialogsCompose.QUICK_COMMANDS_PREFS, MODE_PRIVATE);
+        int count = prefs.getInt(TermuxDialogsCompose.PREF_KEY_BTN_COUNT, TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_COUNT);
         if (index >= 0 && index < count) {
             showEditDrawerButtonDialog(index);
         }
@@ -3150,23 +3144,20 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
     // -----------------------------------------------------------------------------------------
 
-    private static final String DRAWER_PREFS = "betermux_drawer_buttons";
-    private static final String[] DRAWER_BTN_DEFAULT_NAMES = {"Gemini Yolo", "Claude", "", "", ""};
-    private static final String[] DRAWER_BTN_DEFAULT_CMDS  = {
-        "gemini --yolo",
-        "claude --dangerously-skip-permissions",
-        "", "", ""
-    };
-
     /** Modal Quick Commands sheet (replaces legacy side drawer). */
     public void showQuickCommandsDialog() {
-        SharedPreferences prefs = getSharedPreferences(DRAWER_PREFS, MODE_PRIVATE);
-        int count = prefs.getInt("btn_count", 0);
+        SharedPreferences prefs = getSharedPreferences(TermuxDialogsCompose.QUICK_COMMANDS_PREFS, MODE_PRIVATE);
+        int count = prefs.getInt(TermuxDialogsCompose.PREF_KEY_BTN_COUNT, TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_COUNT);
+        boolean runInNewSession = prefs.getBoolean(TermuxDialogsCompose.PREF_KEY_RUN_IN_NEW_SESSION, false);
 
         List<String> labels = new ArrayList<>();
         for (int i = 0; i < count; i++) {
-            String name = prefs.getString("btn_" + (i + 1) + "_name", "");
-            String cmd  = prefs.getString("btn_" + (i + 1) + "_cmd",  "");
+            String defName = i < TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_NAMES.length
+                ? TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_NAMES[i] : "";
+            String defCmd = i < TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_CMDS.length
+                ? TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_CMDS[i] : "";
+            String name = prefs.getString(TermuxDialogsCompose.quickCommandNameKey(i), defName);
+            String cmd  = prefs.getString(TermuxDialogsCompose.quickCommandCmdKey(i), defCmd);
             boolean empty = name.isEmpty() && cmd.isEmpty();
             labels.add(empty ? ("Shortcut #" + (i + 1) + " (tap to configure)")
                 : (name.isEmpty() ? cmd : name + (cmd.isEmpty() ? "" : "  —  " + cmd)));
@@ -3175,22 +3166,29 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         TermuxDialogsCompose.showQuickCommandsDialog(
             this,
             labels.toArray(new String[0]),
-            count < 10,
+            count < TermuxDialogsCompose.MAX_QUICK_COMMANDS,
+            runInNewSession,
+            value -> prefs.edit().putBoolean(TermuxDialogsCompose.PREF_KEY_RUN_IN_NEW_SESSION, value).apply(),
             this::clickDrawerCommand,
             this::showEditDrawerButtonDialog,
             () -> {
-                if (count < 10) {
-                    prefs.edit().putInt("btn_count", count + 1).apply();
-                    DeckBridge.notifyChanged();
-                    showEditDrawerButtonDialog(count);
+                if (count < TermuxDialogsCompose.MAX_QUICK_COMMANDS) {
+                    TermuxDialogsCompose.showAddDrawerButtonDialog(this, count + 1, (newName, newCmd) -> {
+                        prefs.edit()
+                            .putString(TermuxDialogsCompose.quickCommandNameKey(count), newName.trim())
+                            .putString(TermuxDialogsCompose.quickCommandCmdKey(count), newCmd.trim())
+                            .putInt(TermuxDialogsCompose.PREF_KEY_BTN_COUNT, count + 1)
+                            .apply();
+                        DeckBridge.notifyChanged();
+                    });
                 }
             },
             () -> {
                 if (count > 0) {
                     prefs.edit()
-                        .remove("btn_" + count + "_name")
-                        .remove("btn_" + count + "_cmd")
-                        .putInt("btn_count", count - 1)
+                        .remove(TermuxDialogsCompose.quickCommandNameKey(count - 1))
+                        .remove(TermuxDialogsCompose.quickCommandCmdKey(count - 1))
+                        .putInt(TermuxDialogsCompose.PREF_KEY_BTN_COUNT, count - 1)
                         .apply();
                     DeckBridge.notifyChanged();
                     showQuickCommandsDialog();
@@ -3200,11 +3198,13 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
     }
 
     private void showEditDrawerButtonDialog(int idx) {
-        SharedPreferences prefs = getSharedPreferences(DRAWER_PREFS, MODE_PRIVATE);
-        String defName = idx < DRAWER_BTN_DEFAULT_NAMES.length ? DRAWER_BTN_DEFAULT_NAMES[idx] : "";
-        String defCmd  = idx < DRAWER_BTN_DEFAULT_CMDS.length  ? DRAWER_BTN_DEFAULT_CMDS[idx]  : "";
-        String currentName = prefs.getString("btn_" + (idx + 1) + "_name", defName);
-        String currentCmd  = prefs.getString("btn_" + (idx + 1) + "_cmd",  defCmd);
+        SharedPreferences prefs = getSharedPreferences(TermuxDialogsCompose.QUICK_COMMANDS_PREFS, MODE_PRIVATE);
+        String defName = idx < TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_NAMES.length
+            ? TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_NAMES[idx] : "";
+        String defCmd = idx < TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_CMDS.length
+            ? TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_CMDS[idx] : "";
+        String currentName = prefs.getString(TermuxDialogsCompose.quickCommandNameKey(idx), defName);
+        String currentCmd  = prefs.getString(TermuxDialogsCompose.quickCommandCmdKey(idx), defCmd);
 
         TermuxDialogsCompose.showEditDrawerButtonDialog(
             this,
@@ -3213,76 +3213,184 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
             currentCmd,
             (newName, newCmd) -> {
                 prefs.edit()
-                    .putString("btn_" + (idx + 1) + "_name", newName.trim())
-                    .putString("btn_" + (idx + 1) + "_cmd", newCmd.trim())
+                    .putString(TermuxDialogsCompose.quickCommandNameKey(idx), newName.trim())
+                    .putString(TermuxDialogsCompose.quickCommandCmdKey(idx), newCmd.trim())
                     .apply();
                 DeckBridge.notifyChanged();
             },
             () -> {
                 prefs.edit()
-                    .remove("btn_" + (idx + 1) + "_name")
-                    .remove("btn_" + (idx + 1) + "_cmd")
+                    .remove(TermuxDialogsCompose.quickCommandNameKey(idx))
+                    .remove(TermuxDialogsCompose.quickCommandCmdKey(idx))
                     .apply();
                 DeckBridge.notifyChanged();
             }
         );
     }
 
-    private void showMakeScriptDialog() {
-        new Thread(() -> {
-            // Try zsh_history first, fall back to bash_history
-            File histFile = new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".zsh_history");
-            if (!histFile.exists()) histFile = new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".bash_history");
-            if (!histFile.exists()) {
-                runOnUiThread(() -> Toast.makeText(this, "No history file found", Toast.LENGTH_SHORT).show());
-                return;
-            }
-
-            // Parse history: deduplicate, newest-first, cap at 100
-            LinkedHashMap<String, String> seen = new LinkedHashMap<>();
-            try (BufferedReader br = new BufferedReader(new FileReader(histFile))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    // Strip zsh extended format: ": timestamp:elapsed;command"
-                    if (line.startsWith(": ") && line.contains(";")) {
-                        line = line.substring(line.indexOf(';') + 1);
-                    }
-                    line = line.trim();
-                    if (!line.isEmpty()) seen.put(line, line);
-                }
-            } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(this, "Failed to read history", Toast.LENGTH_SHORT).show());
-                return;
-            }
-
-            // Reverse so newest entries appear first, cap at 100
-            List<String> entries = new ArrayList<>(seen.values());
-            java.util.Collections.reverse(entries);
-            if (entries.size() > 100) entries = entries.subList(0, 100);
-
-            final List<String> finalEntries = entries;
+    /** Loads read-only git diff for {@code dirPath} off the UI thread and opens it in FileTabViewer. */
+    public void openGitDiffForDir(@NonNull String dirPath) {
+        showToast("Loading git diff…", false);
+        GitStatusManager.loadDiffAsync(dirPath, 256 * 1024, diff -> {
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                String[] items = finalEntries.toArray(new String[0]);
-                TermuxDialogsCompose.showMakeScriptDialog(this, items, selectedIndices -> {
-                    // Collect in chronological order (reverse of display order)
-                    List<String> selected = new ArrayList<>();
-                    for (int i = selectedIndices.length - 1; i >= 0; i--) {
-                        int idx = selectedIndices[i];
-                        if (idx >= 0 && idx < finalEntries.size()) {
-                            selected.add(finalEntries.get(idx));
-                        }
-                    }
-                    if (selected.isEmpty()) {
-                        Toast.makeText(this, "No commands selected", Toast.LENGTH_SHORT).show();
-                        return;
-                    }
-                    mPendingScriptLines.clear();
-                    mPendingScriptLines.addAll(selected);
-                    mScriptSaver.launch("script.sh");
-                });
+                if (diff == null) {
+                    showToast("Not a git repository or git unavailable", false);
+                    return;
+                }
+                if (diff.isEmpty()) {
+                    showToast("Working tree is clean (no diff)", false);
+                    return;
+                }
+                try {
+                    File diffDir = new File(getCacheDir(), "git-diff");
+                    if (!diffDir.exists()) diffDir.mkdirs();
+                    String safeName = new File(dirPath).getName().replaceAll("[^a-zA-Z0-9._-]", "_");
+                    if (safeName.isEmpty()) safeName = "repo";
+                    File diffFile = new File(diffDir, safeName + ".diff");
+                    java.nio.file.Files.write(
+                        diffFile.toPath(),
+                        diff.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+                    );
+                    openFileTab(diffFile);
+                } catch (Exception e) {
+                    showToast("Failed to open diff: " + e.getMessage(), false);
+                }
             });
-        }).start();
+        });
+    }
+
+    /** Opens the fuzzy-searchable Command Palette (also bound to Ctrl+Shift+P). */
+    public void showCommandPalette() {
+        List<CommandPaletteItem> items = new ArrayList<>();
+
+        // Workspaces
+        for (com.betermux.workspace.ProjectWorkspace ws : com.betermux.workspace.WorkspaceManager.INSTANCE.getState().getValue().getWorkspaces()) {
+            final String wsId = ws.getId();
+            items.add(CommandPaletteItem.create(
+                "ws_" + wsId,
+                ws.getName(),
+                CommandPaletteCategory.WORKSPACE,
+                () -> {
+                    if (mWorkspaceHostBridge != null) {
+                        requestWorkspaceWakeIfNeeded(wsId, () -> {
+                            com.betermux.workspace.WorkspaceManager.setActiveWorkspace(wsId);
+                            switchToTerminalTab(getCurrentSession());
+                        });
+                    } else {
+                        com.betermux.workspace.WorkspaceManager.setActiveWorkspace(wsId);
+                    }
+                },
+                ws.getRootPath(),
+                "workspace project switch"
+            ));
+        }
+
+        // New & existing terminal sessions
+        items.add(CommandPaletteItem.create(
+            "session_new",
+            "New Terminal Session",
+            CommandPaletteCategory.SESSION,
+            () -> {
+                if (mTermuxTerminalSessionActivityClient != null) {
+                    mTermuxTerminalSessionActivityClient.addNewSession(false, null, () -> {
+                        if (!isFinishing() && !isDestroyed()) switchToTerminalTab(getCurrentSession());
+                    });
+                }
+            },
+            "Create a new shell tab",
+            "new tab shell terminal"
+        ));
+        if (mTermuxService != null) {
+            for (TermuxSession ts : getVisibleTermuxSessions()) {
+                if (ts == null || ts.getTerminalSession() == null) continue;
+                final TerminalSession session = ts.getTerminalSession();
+                String title = (session.mSessionName != null && !session.mSessionName.isEmpty())
+                    ? session.mSessionName : session.getTitle();
+                if (title == null || title.isEmpty()) title = "Terminal";
+                items.add(CommandPaletteItem.create(
+                    "sess_" + session.mHandle,
+                    title,
+                    CommandPaletteCategory.SESSION,
+                    () -> switchToTerminalTab(session),
+                    session.getCwd() != null ? session.getCwd() : "",
+                    "switch session tab"
+                ));
+            }
+        }
+
+        // Quick Commands
+        SharedPreferences qPrefs = getSharedPreferences(TermuxDialogsCompose.QUICK_COMMANDS_PREFS, MODE_PRIVATE);
+        int qCount = qPrefs.getInt(TermuxDialogsCompose.PREF_KEY_BTN_COUNT, TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_COUNT);
+        for (int i = 0; i < qCount; i++) {
+            final int idx = i;
+            String defName = i < TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_NAMES.length
+                ? TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_NAMES[i] : "";
+            String defCmd = i < TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_CMDS.length
+                ? TermuxDialogsCompose.DEFAULT_QUICK_COMMAND_CMDS[i] : "";
+            String name = qPrefs.getString(TermuxDialogsCompose.quickCommandNameKey(i), defName);
+            String cmd = qPrefs.getString(TermuxDialogsCompose.quickCommandCmdKey(i), defCmd);
+            if (!name.isEmpty() || !cmd.isEmpty()) {
+                items.add(CommandPaletteItem.create(
+                    "qcmd_" + idx,
+                    name.isEmpty() ? cmd : name,
+                    CommandPaletteCategory.QUICK_COMMAND,
+                    () -> clickDrawerCommand(idx),
+                    cmd,
+                    "quick command shortcut run"
+                ));
+            }
+        }
+
+        // Active localhost ports
+        if (mLiveServers != null) {
+            for (LocalhostServerManager.LocalhostServer srv : mLiveServers) {
+                final String url = "http://localhost:" + srv.getPort();
+                items.add(CommandPaletteItem.create(
+                    "port_" + srv.getPort(),
+                    ":" + srv.getPort() + " · " + srv.getProcessName(),
+                    CommandPaletteCategory.LOCALHOST,
+                    () -> openBrowserTab(url),
+                    url,
+                    "localhost port preview browser server"
+                ));
+            }
+        }
+
+        // Tools & Actions
+        items.add(CommandPaletteItem.create("tool_files", "File Manager", CommandPaletteCategory.TOOL, this::openFileManagerActivity, "Browse, edit & manage files", "files explorer"));
+        items.add(CommandPaletteItem.create("tool_project_files", "Project Files Drawer", CommandPaletteCategory.TOOL, () -> { if (mWorkspaceHostBridge != null) mWorkspaceHostBridge.toggleRightDrawer(); }, "Toggle slide-over file tree", "drawer tree"));
+        items.add(CommandPaletteItem.create("tool_browser", "New Dev Browser Tab", CommandPaletteCategory.TOOL, () -> openBrowserTab("https://www.google.com"), "Preview web apps with Inspector", "web devtools"));
+        items.add(CommandPaletteItem.create("tool_localhost", "Localhost Servers", CommandPaletteCategory.TOOL, this::openLocalhostTab, "Inspect & manage local dev ports", "ports dev server"));
+        items.add(CommandPaletteItem.create("tool_pkg", "Package Manager", CommandPaletteCategory.TOOL, () -> startActivity(new Intent(this, com.termux.app.activities.PackageManagerActivity.class)), "Install & update Termux packages", "pkg apt"));
+        items.add(CommandPaletteItem.create("tool_ssh", "SSH Manager", CommandPaletteCategory.TOOL, () -> startActivity(new Intent(this, com.termux.app.activities.SshManagerActivity.class)), "Saved SSH hosts & tunnels", "remote server"));
+        items.add(CommandPaletteItem.create("tool_agy", "Antigravity Quota", CommandPaletteCategory.TOOL, this::openAntigravityQuotaDialog, "Check AGY usage & limits", "quota agy ai"));
+        items.add(CommandPaletteItem.create("tool_git_diff", "Git Diff (Active Repo)", CommandPaletteCategory.TOOL, () -> {
+            TerminalSession s = getCurrentSession();
+            String cwd = (s != null && s.getCwd() != null) ? s.getCwd() : TermuxConstants.TERMUX_HOME_DIR_PATH;
+            openGitDiffForDir(cwd);
+        }, "Open staged & unstaged diff", "git diff changes"));
+        items.add(CommandPaletteItem.create("tool_clear", "Clear Terminal", CommandPaletteCategory.TOOL, () -> {
+            TerminalSession s = getCurrentSession();
+            if (s != null) s.write("clear\n");
+        }, "Clear active terminal screen", "cls reset"));
+        items.add(CommandPaletteItem.create("tool_settings", "Settings", CommandPaletteCategory.TOOL, this::openSettings, "Preferences, backup & restore", "prefs config"));
+        items.add(CommandPaletteItem.create("tool_themes", "Themes & Layout", CommandPaletteCategory.TOOL, () -> startActivity(new Intent(this, com.termux.app.activities.ThemePickerActivity.class)), "Theme, accent color & UI zoom", "theme accent color layout"));
+
+        CommandPaletteHost.show(this, items);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (event != null
+                && event.getAction() == android.view.KeyEvent.ACTION_DOWN
+                && event.getKeyCode() == android.view.KeyEvent.KEYCODE_P
+                && event.isCtrlPressed()
+                && event.isShiftPressed()) {
+            showCommandPalette();
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     @SuppressLint("RtlHardcoded")
@@ -3573,8 +3681,6 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
 
 
     public void termuxSessionListNotifyUpdated() {
-        if (mTermuxSessionListViewController != null)
-            mTermuxSessionListViewController.notifyDataSetChanged();
         updateSessionTabs();
     }
 
@@ -3640,7 +3746,12 @@ public final class TermuxActivity extends AppCompatActivity implements ServiceCo
         intentFilter.addAction(TERMUX_ACTIVITY.ACTION_RELOAD_STYLE);
         intentFilter.addAction(TERMUX_ACTIVITY.ACTION_REQUEST_PERMISSIONS);
 
-        registerReceiver(mTermuxActivityBroadcastReceiver, intentFilter);
+        ContextCompat.registerReceiver(
+            this,
+            mTermuxActivityBroadcastReceiver,
+            intentFilter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        );
     }
 
     private void unregisterTermuxActivityBroadcastReceiver() {

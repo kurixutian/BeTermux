@@ -107,6 +107,7 @@ interface TermuxChromeCallbacks {
     fun onTipsAndShortcuts()
     fun onOpenSettings()
     fun onOpenAntigravityQuota() {}
+    fun onOpenCommandPalette() {}
     fun onNewTerminalTab()
     fun onSelectTab(item: ChromeTabItem)
     fun onCloseTab(item: ChromeTabItem)
@@ -272,6 +273,7 @@ internal fun TermuxTopChrome(
             onTipsAndShortcuts = callbacks::onTipsAndShortcuts,
             onSettings = callbacks::onOpenSettings,
             onOpenAntigravityQuota = callbacks::onOpenAntigravityQuota,
+            onOpenCommandPalette = callbacks::onOpenCommandPalette,
         )
         HorizontalDivider(thickness = 1.dp, color = palette.borderSubtle)
         if (showSessionTabs) {
@@ -353,6 +355,7 @@ internal fun TermuxStatusLine(
                     onTipsAndShortcuts = callbacks::onTipsAndShortcuts,
                     onSettings = callbacks::onOpenSettings,
                     onOpenAntigravityQuota = callbacks::onOpenAntigravityQuota,
+                    onOpenCommandPalette = callbacks::onOpenCommandPalette,
                 )
                 if (showDeckButton) {
                     ToolbarAction(

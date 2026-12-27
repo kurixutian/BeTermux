@@ -241,13 +241,17 @@ public class RunCommandService extends Service {
 
     private int stopService() {
         runStopForeground();
+        stopSelf();
         return Service.START_NOT_STICKY;
     }
 
     private void runStartForeground() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             setupNotificationChannel();
-            startForeground(TermuxConstants.TERMUX_RUN_COMMAND_NOTIFICATION_ID, buildNotification());
+            Notification notification = buildNotification();
+            if (notification != null) {
+                startForeground(TermuxConstants.TERMUX_RUN_COMMAND_NOTIFICATION_ID, notification);
+            }
         }
     }
 

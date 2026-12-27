@@ -246,6 +246,10 @@ class WorkspaceHostBridge(
                                     activity.openNewTerminalSessionInDir(dirPath)
                                 }
                             },
+                            onOpenGitDiff = { dirPath ->
+                                closeRightDrawer()
+                                activity.openGitDiffForDir(dirPath)
+                            },
                             onOpenFullFileManager = {
                                 closeRightDrawer()
                                 activity.openFileManagerActivity()

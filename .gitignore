@@ -48,3 +48,9 @@ local.properties
 app/release/
 bootstrap-output/
 betermux-release.jks
+
+# Local audits, transcripts, and scratch logs
+docs/BETERMUX_FULL_AUDIT.md
+codex-session-*.md
+output.txt
+*.log
